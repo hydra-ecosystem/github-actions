@@ -36,6 +36,7 @@ runs:
     shell: bash
   - id: plan
     env:
+      NODE_DEFAULTS_API_TOKEN: ${{ github.token }}
       AUDIT_KIND: ${{ inputs.audit-kind }}
     run: python "$GITHUB_ACTION_PATH/../runtime/coordination.py" --github-output "$GITHUB_OUTPUT" --configuration-report "$RUNNER_TEMP/node-audit-configuration.json"
     shell: bash

@@ -62,8 +62,15 @@ and `build` with your project directory and validation script:
 ```
 
 All three source fields are required. Change `repository` and `path` to use your
-own file. `ref` can be a branch, tag, or full commit SHA. Sources are fetched
-without credentials; private defaults repositories are not supported.
+own file. `ref` can be a branch, tag, or full commit SHA. Defaults files are
+downloaded anonymously; private defaults repositories are not supported.
+
+The planning and configuration-preflight steps use the job's read-only token
+for GitHub API commit lookup, avoiding the shared anonymous API quota. The
+token is scoped to those steps through `NODE_DEFAULTS_API_TOKEN`; it is sent
+only to the GitHub.com commit-metadata endpoint. Defaults content, other hosts,
+and redirects never receive it. Dependency commands and project builds do not
+inherit it. Without that dedicated token, commit lookup remains anonymous.
 
 Fetching each source allows up to three attempts within a 90-second retry
 budget, with a socket inactivity timeout of at most 15 seconds. The budget

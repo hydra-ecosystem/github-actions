@@ -53,6 +53,7 @@ runs:
   - name: Read project configuration
     if: ${{ inputs.operation != 'check-prepared' }}
     env:
+      NODE_DEFAULTS_API_TOKEN: ${{ github.token }}
       AUDIT_KIND: ${{ inputs.audit-kind }}
       REFRESH: ${{ inputs.refresh }}
       OPERATION: ${{ inputs.operation }}

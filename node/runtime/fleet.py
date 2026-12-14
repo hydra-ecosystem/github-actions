@@ -70,7 +70,7 @@ class GitHub:
         self.snapshot_locks = {}
         self.snapshot_locks_guard = Lock()
         self.defaults_lock = Lock()
-        # Defaults remain public and unauthenticated, as in the individual audit.
+        # Defaults must not inherit this client's private monitoring token.
         self.cached_defaults = functools.cache(CONFIGURATION["public_read"])
         # Public workflow metadata must not inherit private repository credentials.
         self.public_github = GitHub() if token else self

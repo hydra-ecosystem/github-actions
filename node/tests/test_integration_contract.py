@@ -157,6 +157,20 @@ def test_toolchain_defaults_and_pre_mutation_enforcement():
     assert verify < proposal
 
 
+def test_defaults_token_is_scoped_to_trusted_preflight_steps():
+    for action, selected in (("audit", "Read project configuration"), ("plan", "plan")):
+        steps = yaml.safe_load((ROOT / f"node/{action}/action.yml").read_text())[
+            "runs"
+        ]["steps"]
+        credentialed = [
+            step for step in steps if "NODE_DEFAULTS_API_TOKEN" in step.get("env", {})
+        ]
+        assert len(credentialed) == 1
+        step = credentialed[0]
+        assert step.get("name", step.get("id")) == selected
+        assert step["env"]["NODE_DEFAULTS_API_TOKEN"] == "${{ github.token }}"
+
+
 def test_ci_exercises_every_advertised_combination():
     supported = json.loads((ROOT / "node/runtime/toolchain.json").read_text())[
         "supported"

@@ -502,7 +502,9 @@ def test_malformed_manifest_sections_produce_a_configuration_report(
     assert path.read_text() == before
 
 
-def test_public_download_never_uses_tokens_and_bounds_responses(monkeypatch):
+def test_defaults_authenticate_commit_lookup_but_download_content_anonymously(
+    site, monkeypatch
+):
     client = runpy.run_path(str(RUNTIME / "configuration.py"))
     requests = []
 
@@ -515,7 +517,7 @@ def test_public_download_never_uses_tokens_and_bounds_responses(monkeypatch):
 
         def read(self, limit):
             assert limit == 65537
-            return b"{}"
+            return SHA.encode() if len(requests) == 1 else b"{}"
 
     class Opener:
         def open(self, request, timeout):
@@ -523,12 +525,74 @@ def test_public_download_never_uses_tokens_and_bounds_responses(monkeypatch):
             assert timeout == 15
             return Response()
 
+    def opener(handler):
+        assert isinstance(handler, client["NoRedirect"])
+        return Opener()
+
+    monkeypatch.setenv("NODE_DEFAULTS_API_TOKEN", "job-read-token")
     monkeypatch.setenv("GITHUB_TOKEN", "must-not-be-sent")
+    monkeypatch.setattr(client["urllib"].request, "build_opener", opener)
+    resolved = client["load_configuration"](site[0])
+    assert requests[0].full_url == (
+        "https://api.github.com/repos/owner/settings/commits/main"
+    )
+    assert requests[0].get_header("Authorization") == "Bearer job-read-token"
+    assert requests[1].full_url == (
+        f"https://raw.githubusercontent.com/owner/settings/{SHA}/defaults.json"
+    )
+    assert requests[1].get_header("Authorization") is None
+    assert "job-read-token" not in json.dumps(resolved)
+
+
+@pytest.mark.parametrize(
+    "url,accept",
+    [
+        (
+            "https://api.github.com.example/repos/owner/settings/commits/main",
+            "application/vnd.github.sha",
+        ),
+        (
+            "https://api.github.com/repos/owner/settings/contents/defaults.json",
+            "application/vnd.github.sha",
+        ),
+        (
+            "https://api.github.com/repos/owner/settings/commits/main",
+            "application/json",
+        ),
+    ],
+)
+def test_defaults_token_is_not_sent_outside_commit_metadata(monkeypatch, url, accept):
+    client = runpy.run_path(str(RUNTIME / "configuration.py"))
+
+    class Opener:
+        def open(self, request, timeout):
+            assert request.get_header("Authorization") is None
+            return io.BytesIO(b"{}")
+
+    monkeypatch.setenv("NODE_DEFAULTS_API_TOKEN", "job-read-token")
     monkeypatch.setattr(
         client["urllib"].request, "build_opener", lambda handler: Opener()
     )
-    assert client["public_read"]("https://api.github.com/example") == b"{}"
-    assert "Authorization" not in requests[0].headers
+    assert client["public_read"](url, accept) == b"{}"
+
+
+def test_authenticated_metadata_does_not_authorize_private_defaults(site, monkeypatch):
+    client = runpy.run_path(str(RUNTIME / "configuration.py"))
+
+    class Opener:
+        def open(self, request, timeout):
+            if request.full_url.startswith("https://api.github.com/"):
+                assert request.get_header("Authorization") == "Bearer job-read-token"
+                return io.BytesIO(SHA.encode())
+            assert request.get_header("Authorization") is None
+            raise urllib.error.HTTPError(request.full_url, 404, "private", {}, None)
+
+    monkeypatch.setenv("NODE_DEFAULTS_API_TOKEN", "job-read-token")
+    monkeypatch.setattr(
+        client["urllib"].request, "build_opener", lambda handler: Opener()
+    )
+    with pytest.raises(ValueError, match="HTTP 404"):
+        client["load_configuration"](site[0])
 
 
 @pytest.mark.parametrize("status", [302, 401, 403, 404, 501])
