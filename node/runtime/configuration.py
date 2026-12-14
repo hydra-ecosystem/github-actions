@@ -1,7 +1,8 @@
-"""Resolve public GitHub defaults as bounded JSON data, without credentials."""
+"""Resolve public GitHub defaults as bounded JSON data with anonymous content downloads."""
 
 import http.client
 import json
+import os
 import re
 import runpy
 import time
@@ -191,11 +192,20 @@ def http_failure(error):
 
 
 def public_read(url, accept="application/json"):
-    # Never attach GITHUB_TOKEN: only public sources are supported. Redirects
-    # fail rather than sending a request to a different origin or repository.
-    request = urllib.request.Request(
-        url, headers={"Accept": accept, "User-Agent": "node-audit-shared-defaults"}
-    )
+    # Only commit metadata may use the preflight job token. Content downloads
+    # stay anonymous, and redirects never forward credentials.
+    headers = {"Accept": accept, "User-Agent": "node-audit-shared-defaults"}
+    token = os.environ.get("NODE_DEFAULTS_API_TOKEN", "")
+    if (
+        token
+        and accept == "application/vnd.github.sha"
+        and re.fullmatch(
+            r"https://api\.github\.com/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/commits/[^/?#]+",
+            url,
+        )
+    ):
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(url, headers=headers)
     deadline = time.monotonic() + FETCH_BUDGET
     for attempt in range(1, FETCH_ATTEMPTS + 1):
         try:
