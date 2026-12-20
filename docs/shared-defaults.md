@@ -40,8 +40,9 @@ or publish an equivalent file in your own public configuration repository:
 ```
 
 This policy checks security weekly and proposes routine upgrades quarterly.
-It requires Node 24 and the listed version of the project's existing package
-manager; it does not choose or migrate the package manager. A shared file cannot
+It requires Node 24 and selects the listed target for the project's existing
+package manager. Security proposals can align an older supported manager pin to
+that target through a reviewed PR; they do not migrate the manager. A shared file cannot
 add support for toolchain versions outside the [supported matrix](node-maintenance.md#supported-projects).
 
 ## 2. Point each installation at the source
@@ -179,9 +180,11 @@ resolves references to full commits and freezes its configuration for that run;
 source changes apply to later runs. Configuration reports retain source identities.
 
 Before changing shared policy, verify a representative project's declarations
-and validation script against the proposed values. Align affected declarations,
-pnpm cooldowns, and caller triggers as needed. A shared change can cause the next
-preflight to fail; no automatic migration or repair PR is generated.
+and validation script against the proposed values. Keep pnpm cooldowns and caller
+triggers aligned. A newer supported npm/pnpm target can produce a normal security
+proposal; local overrides retain precedence. Committed validation and repairs
+remain strict until that PR is merged. Unsupported values, downgrades and other
+conflicts fail preflight. No package-manager migration is generated.
 
 Failures reuse one **Node audit configuration** issue per repository. Fix the
 named declaration or override, then rerun. Successful preflight closes the issue;

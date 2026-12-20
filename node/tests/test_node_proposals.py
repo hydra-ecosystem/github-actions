@@ -34,7 +34,7 @@ def release_index(monkeypatch):
     )
 
 
-def site(root, declaration="24\n"):
+def site(root, declaration="24\n", manager="npm"):
     directory = root / "website"
     directory.mkdir(parents=True)
     (root / ".github").mkdir()
@@ -46,14 +46,22 @@ def site(root, declaration="24\n"):
         "name": "node-proposal-test",
         "version": "1.0.0",
         "private": True,
-        "packageManager": "npm@11.9.0",
+        "packageManager": "npm@11.9.0" if manager == "npm" else "pnpm@11.21.0",
         "engines": {"node": ">=24"},
         "scripts": {"check": "node --test"},
     }
     (directory / "package.json").write_text(json.dumps(manifest))
-    (directory / "package-lock.json").write_text(
-        json.dumps({"lockfileVersion": 3, "packages": {"": manifest}})
-    )
+    if manager == "npm":
+        (directory / "package-lock.json").write_text(
+            json.dumps({"lockfileVersion": 3, "packages": {"": manifest}})
+        )
+    else:
+        (directory / "pnpm-lock.yaml").write_text(
+            "lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages: {}\n"
+        )
+        (directory / "pnpm-workspace.yaml").write_bytes(
+            (ROOT / "node/runtime/templates/pnpm-workspace.yaml").read_bytes()
+        )
     return directory
 
 
@@ -183,8 +191,10 @@ def test_publisher_rejects_untrusted_or_stale_node_edits(
 
 
 @pytest.mark.parametrize("failed_check", [False, True])
-def test_node_only_update_reaches_a_real_publisher_branch(
-    tmp_path, monkeypatch, failed_check
+@pytest.mark.parametrize("update", ["node", "manager", "both"])
+@pytest.mark.parametrize("manager", ["npm", "pnpm"])
+def test_toolchain_update_reaches_a_real_publisher_branch(
+    tmp_path, monkeypatch, failed_check, update, manager
 ):
     remote, audit_root, publisher = (
         tmp_path / "remote.git",
@@ -199,7 +209,12 @@ def test_node_only_update_reaches_a_real_publisher_branch(
         ["git", "init", "--bare", str(remote)], check=True, capture_output=True
     )
     git("clone", str(remote), str(audit_root), cwd=tmp_path)
-    site(audit_root)
+    site(audit_root, "24.22.1\n" if update == "manager" else "24\n", manager)
+    if update != "node":
+        path = audit_root / ".github/node-maintenance.json"
+        config = json.loads(path.read_bytes())
+        config["toolchain"] = {manager: "11.21.0" if manager == "npm" else "11.28.5"}
+        path.write_text(json.dumps(config))
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.org")
     git("checkout", "-b", "main")
@@ -219,6 +234,7 @@ def test_node_only_update_reaches_a_real_publisher_branch(
         "auditReportVersion": 2,
         "metadata": {"vulnerabilities": {"total": 0}},
         "vulnerabilities": {},
+        "advisories": {},
     }
 
     def run(directory, *args, **kwargs):
@@ -249,11 +265,21 @@ def test_node_only_update_reaches_a_real_publisher_branch(
             ],
         )
         ENGINE["main"]()
-    assert "1 platform security update" in report.read_text()
-    assert "24.22.1" in report.read_text()
+    if update != "manager":
+        assert "1 platform security update" in report.read_text()
+        assert "24.22.1" in report.read_text()
+    if update != "node":
+        assert "Package-manager target alignment" in report.read_text()
     assert "0 security fixes" in report.read_text()
     git("clone", "--branch", "main", str(remote), str(publisher), cwd=tmp_path)
+    if update != "node":
+        (publisher / "website/package.json").write_bytes(
+            (audit_root / "website/package.json").read_bytes()
+        )
     target = PROPOSAL["publish"](publisher, PROPOSAL["read_plan"](plan_path))
+    manager_target = (
+        PROPOSAL["read_plan"](plan_path).get("manager", {}).get("after", "")
+    )
     binary = tmp_path / "bin"
     binary.mkdir()
     gh = binary / "gh"
@@ -277,6 +303,7 @@ def test_node_only_update_reaches_a_real_publisher_branch(
             "VALIDATION_PASSED": str(not failed_check).lower(),
             "RUNNER_TEMP": str(tmp_path),
             "NODE_UPDATE_VERSION": target,
+            "MANAGER_UPDATE_TARGET": manager_target,
             "PR_FOOTER": "Sample run",
         },
         capture_output=True,
@@ -288,17 +315,21 @@ def test_node_only_update_reaches_a_real_publisher_branch(
         git("--git-dir", str(remote), "show", f"{branch}:website/.nvmrc", cwd=tmp_path)
         == "24.22.1"
     )
-    assert (
-        git(
-            "--git-dir",
-            str(remote),
-            "diff",
-            "--name-only",
-            original,
-            branch,
-            cwd=tmp_path,
+    assert git(
+        "--git-dir",
+        str(remote),
+        "diff",
+        "--name-only",
+        original,
+        branch,
+        cwd=tmp_path,
+    ) == "\n".join(
+        sorted(
+            [
+                *(["website/.nvmrc"] if update != "manager" else []),
+                *(["website/package.json"] if update != "node" else []),
+            ]
         )
-        == "website/.nvmrc"
     )
     commands = [
         json.loads(line)
@@ -306,7 +337,10 @@ def test_node_only_update_reaches_a_real_publisher_branch(
     ]
     create = next(command for command in commands if command[:2] == ["pr", "create"])
     assert ("--draft" in create) == failed_check
-    assert (
-        create[create.index("--title") + 1]
-        == "Node security: runtime security update to 24.22.1"
+    expected_title = (
+        f"Node security: package-manager target {manager_target} and dependency maintenance"
+        if update == "manager"
+        else "Node security: runtime security update to 24.22.1"
+        + (f" and manager target {manager_target}" if update == "both" else "")
     )
+    assert create[create.index("--title") + 1] == expected_title

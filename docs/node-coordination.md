@@ -71,14 +71,21 @@ The push trigger watches only these paths:
 paths:
 - '**/pnpm-lock.yaml'
 - '**/package-lock.json'
+- '**/package.json'
 - '.github/node-maintenance.json'
+- '**/.nvmrc'
+- '**/.node-version'
 ```
 
-Stable lockfile patterns follow a project when its directory changes without
-requiring the action to rewrite its own caller. A read-only precheck ignores
-lockfile changes outside the selected project. A configuration change always
-checks the newly selected project. Unrelated source and documentation pushes do
-not trigger maintenance. Other project CI remains responsible for those changes.
+The lockfile and `package.json` patterns cover the repository. The planner
+checks only the selected project's package files and ignores changes in other
+projects. A configuration change always checks the newly selected project.
+Existing coordinated callers must add `**/package.json` to their `push.paths`
+when they update the caller template. This lets a manager-only merge start a
+refresh of an existing proposal. Without this caller update, a `package.json`
+only merge does not trigger coordinated maintenance. Other source and
+documentation pushes do not trigger maintenance. Other project CI remains
+responsible for those changes.
 
 Every relevant push runs a frozen install, complete audit, and `validationScript`
 against committed dependencies, even if no proposal remains open. This validation

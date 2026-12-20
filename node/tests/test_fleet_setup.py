@@ -161,7 +161,18 @@ def project(manager):
 
 
 @pytest.mark.parametrize(
-    "problem", [None, "branch", "paths", "permissions", "condition", "unsupported"]
+    "problem",
+    [
+        None,
+        "package-json-path",
+        "historical-paths",
+        "historical-node-paths",
+        "branch",
+        "paths",
+        "permissions",
+        "condition",
+        "unsupported",
+    ],
 )
 def test_fleet_accepts_coordinated_installation_and_checks_trigger_contract(problem):
     github = GitHub()
@@ -173,6 +184,21 @@ def test_fleet_accepts_coordinated_installation_and_checks_trigger_contract(prob
         .replace("__DEFAULT_BRANCH__", "main")
     )
     caller["on"]["schedule"] = [{"cron": cron} for cron in ["0 2 * * 1", "0 2 1 */3 *"]]
+    if problem == "package-json-path":
+        contract = json.loads(github.repos["owner/actions"]["node/contract.json"])
+        paths = contract["coordinated_maintenance"]["push_paths"]
+        if "**/package.json" not in paths:
+            paths.insert(2, "**/package.json")
+            github.repos["owner/actions"]["node/contract.json"] = data(contract)
+        caller["on"]["push"]["paths"] = paths
+    if problem in {"historical-paths", "historical-node-paths"}:
+        caller["on"]["push"]["paths"] = [
+            "**/pnpm-lock.yaml",
+            "**/package-lock.json",
+            ".github/node-maintenance.json",
+        ]
+        if problem == "historical-node-paths":
+            caller["on"]["push"]["paths"].extend(["**/.nvmrc", "**/.node-version"])
     if problem == "branch":
         caller["on"]["push"]["branches"] = ["wrong"]
     if problem == "paths":
@@ -189,7 +215,13 @@ def test_fleet_accepts_coordinated_installation_and_checks_trigger_contract(prob
         yaml.safe_dump(caller).encode()
     )
     result = FLEET["check_repository"](github, "owner/project", SOURCE)
-    assert result["status"] == ("ok" if problem is None else "failed"), result
+    expected = (
+        "ok"
+        if problem
+        in {None, "package-json-path", "historical-paths", "historical-node-paths"}
+        else "failed"
+    )
+    assert result["status"] == expected, result
 
 
 @pytest.mark.parametrize("coordinated", [False, True])

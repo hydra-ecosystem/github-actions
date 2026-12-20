@@ -61,6 +61,14 @@ path.write_bytes(text.encode())
 PY
 }
 proposal_title() {
+  if [ -n "${MANAGER_UPDATE_TARGET:-}" ]; then
+    if [ -n "${NODE_UPDATE_VERSION:-}" ]; then
+      printf 'Node: runtime security update to %s and manager target %s\n' "$NODE_UPDATE_VERSION" "$MANAGER_UPDATE_TARGET"
+    else
+      printf 'Node: package-manager target %s and dependency maintenance\n' "$MANAGER_UPDATE_TARGET"
+    fi
+    return
+  fi
   if [ -n "${NODE_UPDATE_VERSION:-}" ]; then
     printf 'Node: runtime security update to %s\n' "$NODE_UPDATE_VERSION"
     return

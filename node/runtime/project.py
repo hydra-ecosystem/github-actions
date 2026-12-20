@@ -79,7 +79,7 @@ def node_satisfies(version, expression):
     return any(alternatives)
 
 
-def resolve_toolchain(root, directory, manifest, settings, baseline):
+def resolve_toolchain(root, directory, manifest, settings, baseline, *, planning=False):
     selected = {"minimumReleaseAge": baseline["minimumReleaseAge"]}
     settings = {} if settings is None else settings
     if not isinstance(settings, dict) or not set(settings) <= {"node", "npm", "pnpm"}:
@@ -152,9 +152,14 @@ def resolve_toolchain(root, directory, manifest, settings, baseline):
     selected.update(manager=kind, **{kind: version})
     requested = settings.get(kind, "project")
     if requested != "project" and requested != version:
-        raise ValueError(
-            f"package.json packageManager={manager} conflicts with node-maintenance.json toolchain.{kind}={requested!r}; align the declarations before running"
-        )
+        if planning:
+            NODE_PROPOSAL["MANAGER"]["validate_target"](manager, requested)
+            version = requested
+            selected[kind] = version
+        else:
+            raise ValueError(
+                f"package.json packageManager={manager} conflicts with node-maintenance.json toolchain.{kind}={requested!r}; run a security proposal for a supported newer target, or align the declarations"
+            )
     supported = baseline["supported"]
     if (
         selected["node"].split(".")[0] not in supported["node"]
@@ -235,7 +240,9 @@ def project_directory(root, config):
     return directory, manifest
 
 
-def project(root: Path, config=None, sources=None) -> tuple[Path, dict]:
+def project(
+    root: Path, config=None, sources=None, *, planning=False
+) -> tuple[Path, dict]:
     root = root.resolve()
     if config is None:
         config = CONFIGURATION["load_configuration"](root, sources)
@@ -288,7 +295,7 @@ def project(root: Path, config=None, sources=None) -> tuple[Path, dict]:
     if "toolchain" in config and config["toolchain"] is None:
         raise ValueError("node-maintenance.json toolchain must be an object")
     selected = resolve_toolchain(
-        root, directory, manifest, config.get("toolchain"), baseline
+        root, directory, manifest, config.get("toolchain"), baseline, planning=planning
     )
     if "minimumReleaseAgeDays" in config:
         selected["minimumReleaseAge"] = config["minimumReleaseAgeDays"] * 1440
@@ -490,19 +497,37 @@ def resolve_for_run(
             )
         return directory, selected
     config = CONFIGURATION["load_configuration"](root, sources)
-    directory, selected = project(root, config=config)
-    if node_update_path is not None:
-        plan = NODE_PROPOSAL["prepare"](root, directory, selected, enabled=propose_node)
-        try:
+    CONFIGURATION["validate_settings"](config, "resolved configuration")
+    directory, manifest = project_directory(root, config)
+    original_manifest = (directory / "package.json").read_bytes()
+    plan = None
+    try:
+        manager_plan = (
+            NODE_PROPOSAL["MANAGER"]["prepare"](
+                manifest, config, sources, configuration_inputs(root, directory)
+            )
+            if propose_node and node_update_path is not None
+            else None
+        )
+        NODE_PROPOSAL["MANAGER"]["apply"](directory, manager_plan)
+        directory, selected = project(root, config=config)
+        if node_update_path is not None:
+            plan = NODE_PROPOSAL["prepare"](
+                root, directory, selected, enabled=propose_node
+            )
+            if manager_plan is not None:
+                plan["manager"] = manager_plan
             NODE_PROPOSAL["write_changes"](root, plan)
             config = CONFIGURATION["merge_shared"](
                 config, CONFIGURATION["local_configuration"](root)
             )
             directory, selected = project(root, config=config)
-        except (OSError, ValueError):
+            write_json(node_update_path, plan)
+    except (OSError, ValueError):
+        if plan is not None:
             NODE_PROPOSAL["write_changes"](root, plan, restore=True)
-            raise
-        write_json(node_update_path, plan)
+        (directory / "package.json").write_bytes(original_manifest)
+        raise
     if snapshot_path is not None:
         write_json(
             snapshot_path,

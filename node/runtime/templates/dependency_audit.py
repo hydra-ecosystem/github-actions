@@ -25,6 +25,7 @@ ADVISORY_NOTES = runpy.run_path(str(Path(__file__).parents[1] / "advisory_notes.
 NODE_RELEASES = runpy.run_path(str(Path(__file__).parents[1] / "node_releases.py"))
 HISTORY = runpy.run_path(str(Path(__file__).parents[1] / "history.py"))
 REPAIR_CHOICES = runpy.run_path(str(Path(__file__).parents[1] / "repair_choices.py"))
+TOOLCHAIN_PROPOSAL = runpy.run_path(str(Path(__file__).parents[1] / "node_proposal.py"))
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "moderate": 2, "low": 3, "info": 4}
 DIRECTORY_PATTERN = re.compile(r"[A-Za-z0-9_./ -]+")
@@ -449,7 +450,10 @@ def restore_invalid_state(
 
 
 def run(
-    directory: Path, *args: str, deadline: float | None = None
+    directory: Path,
+    *args: str,
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     unsupported = unsupported_npm_shrinkwrap(directory)
     command = (
@@ -474,17 +478,29 @@ def run(
             command, 124, "", "Dependency audit time budget exhausted."
         )
     # Some runners name GNU timeout gnutimeout; use its process-group kill.
-    result = subprocess.run(
-        [
-            shutil.which("gnutimeout") or "timeout",
-            "--signal=KILL",
-            f"{timeout}s",
-            *command,
-        ],
-        cwd=directory,
-        capture_output=True,
-        text=True,
-    )
+    timed_command = [
+        shutil.which("gnutimeout") or "timeout",
+        "--signal=KILL",
+        f"{timeout}s",
+        *command,
+    ]
+    if env is None:
+        result = subprocess.run(
+            timed_command,
+            cwd=directory,
+            capture_output=True,
+            text=True,
+        )
+    else:
+        process_env = os.environ.copy()
+        process_env.update(env)
+        result = subprocess.run(
+            timed_command,
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            env=process_env,
+        )
     if result.returncode in (-9, 137):
         result = subprocess.CompletedProcess(
             command, 124, result.stdout, result.stderr + "\nCommand timed out."
@@ -3275,6 +3291,7 @@ def prepare(
     validate_only=False,
     prepare_only=False,
     platform=None,
+    toolchain_plan=None,
 ) -> str:
     # Leave time in the 60-minute job to write and upload a partial report.
     deadline = time.monotonic() + 45 * 60
@@ -4081,6 +4098,13 @@ def prepare(
             "Checked committed dependencies without attempting repairs or routine upgrades.\n\n"
             + report.partition("\n")[2]
         )
+    if toolchain_plan is not None:
+        report = (
+            report.partition("\n")[0]
+            + "\n\n"
+            + TOOLCHAIN_PROPOSAL["MANAGER"]["describe"](toolchain_plan.get("manager"))
+            + report.partition("\n")[2].lstrip("\n")
+        )
     if prepare_only and not audit_errors:
         record = {
             "version": 1,
@@ -4102,6 +4126,10 @@ def prepare(
             "initial_ids": sorted(initial_ids or ()),
             "remaining_ids": sorted(remaining_ids or ()),
         }
+        if toolchain_plan is not None:
+            record["toolchain_plan_sha256"] = TOOLCHAIN_PROPOSAL["plan_digest"](
+                toolchain_plan
+            )
         report += "\n" + history_marker(record, max_encoded=524288) + "\n"
         heading, separator, tail = report.partition("\n")
         report = (
@@ -4130,6 +4158,47 @@ def dependency_state(snapshot):
         name: hashlib.sha256(data).hexdigest()
         for name, data in sorted({"package.json": snapshot[0], **snapshot[1]}.items())
     }
+
+
+def check_manager_transition(directory, proposal):
+    if proposal is None:
+        return
+    before = valid_snapshot(directory)
+    if before is None:
+        raise ValueError("Invalid package files before manager transition")
+    arguments = (
+        ("install", "--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile")
+        if manager(directory) == "pnpm"
+        else ("ci", "--ignore-scripts", "--no-audit", "--no-fund")
+    )
+    try:
+        result = run(
+            directory,
+            *arguments,
+            deadline=time.monotonic() + 900,
+            env={
+                "npm_config_package_lock_only": "false",
+                "npm_config_lockfile_only": "false",
+                "pnpm_config_lockfile_only": "false",
+            },
+        )
+        if result.returncode or valid_snapshot(directory) != before:
+            raise ValueError(
+                "Configured manager failed frozen installation or changed package files"
+            )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        restore_snapshot(directory, before)
+        raise
+
+
+def check_toolchain_plan(record, path):
+    if path is None:
+        if record.get("toolchain_plan_sha256") is not None:
+            raise ValueError("Sealed toolchain update plan is missing")
+        return None
+    plan = TOOLCHAIN_PROPOSAL["read_plan"](path)
+    TOOLCHAIN_PROPOSAL["verify_seal"](plan, record)
+    return plan
 
 
 def check_prepared_history(report, directory):
@@ -4411,6 +4480,7 @@ def main() -> None:
             trusted_workflow_sha=args.trusted_workflow_sha,
             prefix=args.artifact_prefix,
         )
+        check_toolchain_plan(history_record(sealed_report), args.node_update)
         trailers = "\n".join(
             f"Node-Audit-{key.replace('_', '-')}: {value}"
             for key, value in locator.items()
@@ -4449,13 +4519,9 @@ def main() -> None:
         return
     validation: dict = {}
     if args.check_prepared:
-        node_plan = None
-        if args.node_update is not None:
-            node_proposal = runpy.run_path(
-                str(Path(__file__).parents[1] / "node_proposal.py")
-            )
-            node_plan = node_proposal["read_plan"](args.node_update)
         record = check_prepared_history(args.report.read_bytes(), directory)
+        node_proposal = TOOLCHAIN_PROPOSAL
+        node_plan = check_toolchain_plan(record, args.node_update)
         if record.get("manager") != manager(directory) or any(
             not isinstance(record.get(key), str)
             or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", record[key]) is None
@@ -4540,6 +4606,13 @@ def main() -> None:
             resolved = json.loads(args.resolved_config.read_bytes())
             patches = resolved["configuration"].get("localPatches", [])
             advisory_notes = resolved["configuration"].get("advisoryNotes", {})
+        if node_plan is not None and node_plan.get("manager") is not None:
+            if args.validate_only:
+                raise ValueError(
+                    "Committed-state validation cannot propose manager updates"
+                )
+            TOOLCHAIN_PROPOSAL["verify_candidate"](Path.cwd().resolve(), node_plan)
+            check_manager_transition(directory, node_plan["manager"])
         report = prepare(
             directory,
             validation=validation,
@@ -4552,6 +4625,7 @@ def main() -> None:
             validate_only=args.validate_only,
             prepare_only=args.prepare_only,
             platform=NODE_RELEASES["collect"](node_plan),
+            toolchain_plan=node_plan,
         )
         if args.node_update is not None:
             node_proposal = runpy.run_path(
