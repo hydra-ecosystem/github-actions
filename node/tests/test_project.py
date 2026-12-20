@@ -261,7 +261,7 @@ def configure(root, **settings):
 
 
 @pytest.mark.parametrize("node", ["22", "24"])
-@pytest.mark.parametrize("pnpm", ["11.20.0", "11.21.0"])
+@pytest.mark.parametrize("pnpm", ["11.20.0", "11.21.0", "11.28.5"])
 def test_follow_project_supported_matrix(website, node, pnpm):
     root, site = website
     (site / ".nvmrc").write_text(node)

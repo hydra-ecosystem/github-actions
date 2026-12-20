@@ -20,7 +20,7 @@ The released two-job caller below retains one combined maintenance PR.
   subdirectory, with one `package.json` and one lockfile.
 - Node 22 (at least 22.13.0) or Node 24.
 - **npm 11.9.0**, pinned in `packageManager`, with a version-3 `package-lock.json`.
-- **pnpm 11.20.0 or 11.21.0**, pinned in `packageManager`, with lockfile version
+- **pnpm 11.20.0, 11.21.0, or 11.28.5**, pinned in `packageManager`, with lockfile version
   9.0 and a standalone `pnpm-workspace.yaml` containing `packages: ["."]`.
 - A package script that runs the checks needed to validate dependency changes.
   It can run tests, lint, a build, or several checks.
@@ -115,11 +115,24 @@ review the diff, then repeat `npm ci` and the validation script. The resulting
 #### pnpm
 
 Keep your existing supported exact pin, including any Corepack integrity suffix.
-For a project using pnpm 11.21.0, the field is:
+For a project using pnpm 11.28.5, the field is:
 
 ```json
-{"packageManager": "pnpm@11.21.0"}
+{"packageManager": "pnpm@11.28.5"}
 ```
+
+Use 11.28.5 for the fixes in [GHSA-vhr2-359g-qgjm](https://github.com/pnpm/pnpm/security/advisories/GHSA-vhr2-359g-qgjm)
+and [GHSA-8phr-vrxr-cgqc](https://github.com/pnpm/pnpm/security/advisories/GHSA-8phr-vrxr-cgqc).
+Older supported versions remain accepted for existing integrations; this workflow
+does not upgrade the package manager. If shared defaults constrain pnpm to an
+older version, set `"toolchain": {"pnpm": "11.28.5"}` in the local
+`.github/node-maintenance.json` to match the manifest. This overrides only that
+constraint and preserves other inherited settings.
+
+Selected repairs preserve unrelated lockfile metadata. With pnpm 11.28.5,
+disabling project hooks can remove `untrackedPnpmfileReadPackageHook` from a
+lockfile that records it. Such a repair is refused and requires manual handling;
+the workflow does not waive the metadata check or execute hooks to complete it.
 
 Merge the [standalone workspace policy](../node/runtime/templates/pnpm-workspace.yaml)
 into `app/pnpm-workspace.yaml`:

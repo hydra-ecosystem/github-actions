@@ -90,7 +90,33 @@ def check_pnpm_repair(project, command, version):
         workspace.write_text(repair["update_policy"](workspace.read_text(), items))
         result = engine["run"](fixture, *repair["CANDIDATE_INSTALL"])
         assert result.returncode == 0, result.stderr
-        repair["check_scope"](before, engine["valid_snapshot"](fixture), items)
+        after = engine["valid_snapshot"](fixture)
+        old_lock = yaml.safe_load(before[1]["pnpm-lock.yaml"])
+        new_lock = yaml.safe_load(after[1]["pnpm-lock.yaml"])
+        if (
+            old_lock.get("untrackedPnpmfileReadPackageHook") is False
+            and "untrackedPnpmfileReadPackageHook" not in new_lock
+        ):
+            # New pnpm versions can drop hook metadata when hooks are disabled.
+            # This must remain a rejected candidate, not an exception in production.
+            try:
+                repair["check_scope"](before, after, items)
+            except ValueError as error:
+                assert "unrelated lockfile metadata or edges" in str(error), str(error)
+            else:
+                raise AssertionError("Repair accepted dropped hook metadata")
+            # Prove the rejected delta contains only this metadata and the selection.
+            del old_lock["untrackedPnpmfileReadPackageHook"]
+            comparison = list(before)
+            comparison[1] = {
+                **before[1],
+                "pnpm-lock.yaml": yaml.safe_dump(old_lock).encode(),
+            }
+            repair["check_scope"](comparison, after, items)
+            scope_result = "hook metadata drift refused"
+        else:
+            repair["check_scope"](before, after, items)
+            scope_result = "selected pin updated"
     assert not any(path.exists() for path in markers.values()), (
         "Preparation executed a project hook"
     )
@@ -100,7 +126,10 @@ def check_pnpm_repair(project, command, version):
             lock["importers"]["."]["dependencies"]["react-dom"]["version"]
             == "18.2.0(react@18.2.0)"
         )
-    return "passed (real local/global hooks, view/audit/install, selected direct pin and unrelated peer suffix)"
+    return (
+        "passed (real local/global hooks suppressed, view/audit/install, "
+        f"{scope_result}, unrelated peer suffix preserved)"
+    )
 
 
 def check_npm_policy(version):

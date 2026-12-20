@@ -278,6 +278,31 @@ def test_inherited_constraint_rejects_project_drift_without_rewriting(
     assert (website / ".nvmrc").read_text() == "22\n"
 
 
+def test_patched_pnpm_requires_matching_local_override_of_shared_pin(site, monkeypatch):
+    root, website = site
+    defaults = json.loads(
+        (RUNTIME.parents[1] / "defaults/node-maintenance.json").read_text()
+    )
+    public_sources(monkeypatch, {("owner/settings", "defaults.json"): defaults})
+    manifest_path = website / "package.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["packageManager"] = "pnpm@11.28.5"
+    manifest_path.write_text(json.dumps(manifest))
+    before = manifest_path.read_bytes()
+
+    with pytest.raises(ValueError, match="conflicts with.*toolchain.pnpm"):
+        module["project"](root)
+    configure(root, toolchain={"pnpm": "11.28.5"})
+    directory, selected = module["project"](root)
+
+    assert directory == website
+    assert selected["pnpm"] == "11.28.5"
+    assert selected["node"] == defaults["toolchain"]["node"]
+    assert selected["minimumReleaseAge"] == defaults["minimumReleaseAgeDays"] * 1440
+    assert selected["maintenance"] == defaults["maintenance"]
+    assert manifest_path.read_bytes() == before
+
+
 def test_nested_defaults_and_commit_cache(site, monkeypatch):
     root, _ = site
     calls = public_sources(
