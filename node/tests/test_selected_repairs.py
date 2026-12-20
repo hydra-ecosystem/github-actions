@@ -1015,6 +1015,19 @@ def test_candidate_scope_preserves_unrelated_metadata_and_peer_suffixes(
         REPAIR["check_scope"](before, after, [ITEM])
 
 
+def test_candidate_scope_rejects_dropped_pnpm_hook_tracking_metadata(tmp_path):
+    repair_files(tmp_path)
+    path = tmp_path / "pnpm-lock.yaml"
+    lock = yaml.safe_load(path.read_text())
+    lock["untrackedPnpmfileReadPackageHook"] = False
+    path.write_text(yaml.safe_dump(lock))
+    before = ENGINE["valid_snapshot"](tmp_path)
+    after = repair_files(tmp_path, ITEM["to"])
+
+    with pytest.raises(ValueError, match="unrelated lockfile metadata or edges"):
+        REPAIR["check_scope"](before, after, [ITEM])
+
+
 @pytest.mark.parametrize("name", ["qs", "@scope/qs"])
 @pytest.mark.parametrize("retain_other_version", [False, True])
 @pytest.mark.parametrize(
