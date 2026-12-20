@@ -19,7 +19,7 @@ The released two-job caller below retains one combined maintenance PR.
 - One project directory, at the repository root (`"directory": "."`) or in a
   subdirectory, with one `package.json` and one lockfile.
 - Node 22 (at least 22.13.0) or Node 24.
-- **npm 11.9.0**, pinned in `packageManager`, with a version-3 `package-lock.json`.
+- **npm 11.9.0 or 11.21.0**, pinned in `packageManager`, with a version-3 `package-lock.json`.
 - **pnpm 11.20.0, 11.21.0, or 11.28.5**, pinned in `packageManager`, with lockfile version
   9.0 and a standalone `pnpm-workspace.yaml` containing `packages: ["."]`.
 - A package script that runs the checks needed to validate dependency changes.
@@ -123,11 +123,11 @@ For a project using pnpm 11.28.5, the field is:
 
 Use 11.28.5 for the fixes in [GHSA-vhr2-359g-qgjm](https://github.com/pnpm/pnpm/security/advisories/GHSA-vhr2-359g-qgjm)
 and [GHSA-8phr-vrxr-cgqc](https://github.com/pnpm/pnpm/security/advisories/GHSA-8phr-vrxr-cgqc).
-Older supported versions remain accepted for existing integrations; this workflow
-does not upgrade the package manager. If shared defaults constrain pnpm to an
-older version, set `"toolchain": {"pnpm": "11.28.5"}` in the local
-`.github/node-maintenance.json` to match the manifest. This overrides only that
-constraint and preserves other inherited settings.
+Older supported versions remain accepted for existing integrations. Set
+`"toolchain": {"pnpm": "11.28.5"}` locally or in shared defaults to request a
+target-alignment PR for an older supported pnpm pin. Local fields override
+inherited settings. A newer manifest pin requires a matching local override
+when inherited defaults still constrain an older version; downgrades are refused.
 
 Selected repairs preserve unrelated lockfile metadata. With pnpm 11.28.5,
 disabling project hooks can remove `untrackedPnpmfileReadPackageHook` from a
@@ -393,11 +393,33 @@ updates that evidence only after successful separate validation and publication.
 
 ## Toolchain selection
 
-The basic setup follows project declarations. Explicit or inherited constraints
-must agree with them; the workflow fails on disagreement and does not rewrite
-files. Use `toolchain.node`, `toolchain.npm`, or `toolchain.pnpm` to constrain the
-relevant tool, or `"project"` to follow its declaration. An empty object does not
-erase inherited constraints. The unused package-manager constraint is ignored.
+The basic setup follows project declarations. Use `toolchain.node`,
+`toolchain.npm`, or `toolchain.pnpm` to select the relevant tool, or `"project"`
+to retain its declaration. An empty object does not erase inherited constraints.
+The unused package-manager constraint is ignored.
+
+An exact supported npm or pnpm target newer than the manifest pin produces a
+same-manager update in the normal security proposal (or the legacy combined
+proposal). For example, `"toolchain": {"npm": "11.21.0"}` requests an update
+from npm 11.9.0. Both source and target must be in the supported matrix.
+The manager transition must pass a scripts-disabled frozen installation without
+changing the manifest, lockfile or policy beyond the proposed `packageManager`
+field. Ordinary dependency maintenance then runs with that target. The separate
+runner validates the exact candidate and project script. Failed validation keeps
+the proposal in draft, following the existing publication policy.
+
+Manager updates are reported separately from package security-fix counts. They
+can be combined with a Node security update; they never migrate npm to pnpm or
+merge a PR. A pnpm integrity pin is replaced with the target release's SHA-512
+integrity from verified registry metadata. Missing metadata refuses the update.
+If you already use the coordinated caller, add `**/package.json` to its
+`push.paths` so a manager-only merge can refresh an existing proposal. See the
+[coordinated caller update](node-coordination.md#what-runs-and-when).
+Unspecified or `"project"` settings keep the current pin. Unsupported sources or
+targets, downgrades, source/defaults drift and conflicting Node constraints fail
+preflight. Committed-state validation, selected repair, and the routine-upgrades
+channel remain strict and do not rewrite manager declarations. Run the security
+proposal and merge its reviewed update before rerunning a mismatched channel.
 
 Node may be a major or exact stable release; aliases such as `lts/*` are rejected.
 An explicit `toolchain.node` can also supply Node when no declaration file exists.

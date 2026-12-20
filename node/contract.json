@@ -65,6 +65,14 @@
     "npm",
     "pnpm"
   ],
+  "manager_target_proposals": {
+    "configuration": ["toolchain.npm", "toolchain.pnpm"],
+    "channels": ["security", "legacy"],
+    "source_and_target": "explicitly supported exact versions",
+    "downgrades": false,
+    "migration": false,
+    "local_override_precedence": true
+  },
   "project_scope": "one standalone package directory and lockfile",
   "validation_script_default": "build",
   "local_patches": {
@@ -98,6 +106,7 @@
     "push_paths": [
       "**/pnpm-lock.yaml",
       "**/package-lock.json",
+      "**/package.json",
       ".github/node-maintenance.json",
       "**/.nvmrc",
       "**/.node-version"
