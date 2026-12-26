@@ -430,6 +430,12 @@ def test_describe_retains_common_same_minor_patch_across_advisories(
             value = ["2.14.3"]
         elif package.startswith("launch-editor@2.14.1 "):
             value = []
+        elif fields == ("versions", "--json"):
+            value = ["2.13.9", "2.14.1", "2.14.2", "2.14.3"]
+        elif package.startswith("launch-editor@2.14.2 "):
+            value = [] if package.endswith(">=2.14.3") else ["2.14.2"]
+        elif package.startswith("launch-editor@2.14.3 "):
+            value = ["2.14.3"]
         else:
             raise AssertionError(package)
         return SimpleNamespace(returncode=0, stdout=json.dumps(value))
@@ -507,7 +513,7 @@ def test_only_verified_compatible_exact_pins_receive_candidate_evidence(
                 if problem == "unknown-parent"
                 else {"dependencies": {"launch-editor": "^2.0.0"}}
             )
-        elif package.startswith("launch-editor@^2.0.0"):
+        elif package.endswith((" ^2.0.0", "@^2.0.0 >=2.14.2")):
             value = [] if problem == "blocked-parent" else ["2.14.2"]
         elif package.startswith("launch-editor@2.14.1 "):
             value = []
@@ -561,6 +567,12 @@ def test_vulnerable_proof_checks_each_installed_version(monkeypatch, tmp_path, p
     def registry(directory, command, package, *fields, **kwargs):
         if package == "express@4.22.3":
             value = {"dependencies": {"body-parser": "~1.20.5"}}
+        elif fields == ("versions", "--json"):
+            value = ["1.20.6", "1.20.7", "1.20.8", "1.20.9", "2.4.0"]
+        elif package in ("body-parser@1.20.9 >=1.20.9", "body-parser@1.20.9 ~1.20.5"):
+            value = "1.20.9"
+        elif package.startswith(("body-parser@1.20.7 >=", "body-parser@1.20.8 >=")):
+            value = []
         elif package == f"body-parser@{affected}":
             value = "1.20.8"  # Real pnpm returns one matching version, not every match.
         elif package == "body-parser@>=1.20.9":
@@ -594,6 +606,79 @@ def test_vulnerable_proof_checks_each_installed_version(monkeypatch, tmp_path, p
     assert detail.get("_verifiedVulnerableVersions") == expected
     assert detail["_verifiedRepairVersions"] == ["1.20.9"]
     assert detail["_verifiedPatchedVersions"] == ["1.20.9", "2.4.0"]
+
+
+@pytest.mark.parametrize(
+    ("published", "parent", "expected"),
+    [
+        (["2.14.0", "2.14.1", "2.14.2", "2.14.3", "3.0.0"], None, "2.14.2"),
+        (["2.14.1", "2.14.2", "2.15.0", "3.0.0"], "^2.0.0", "2.14.2"),
+        (["2.14.1", "2.14.2", "2.14.3", "3.0.0"], "2.14.1 || 2.14.3", "2.14.3"),
+        (["2.14.1", "2.14.2-beta.1", "2.15.0", "3.0.0"], None, None),
+        (["2.14.1", *(f"2.14.{n}" for n in range(2, 70)), "3.0.0"], None, None),
+        (None, None, None),
+    ],
+    ids=["direct", "parent", "parent-excludes", "no-patch", "too-many", "unavailable"],
+)
+def test_newer_release_does_not_hide_a_same_minor_patch(
+    monkeypatch, tmp_path, published, parent, expected
+):
+    """Real pnpm returns only the latest version matching a range."""
+    data = findings(False)
+    policy = {"overrides": {"launch-editor": "2.14.1"}}
+    lock = {"snapshots": {}}
+    if parent:
+        lock["snapshots"]["parent@1.0.0"] = {
+            "dependencies": {"launch-editor": "2.14.1"}
+        }
+    files = {
+        "pnpm-workspace.yaml": yaml.safe_dump(policy).encode(),
+        "pnpm-lock.yaml": yaml.safe_dump(lock).encode(),
+    }
+
+    def key(version):
+        return tuple(map(int, version.split(".")))
+
+    def matches(version, comparator):
+        if comparator.startswith(">="):
+            return key(version) >= key(comparator[2:])
+        if comparator.startswith("^"):
+            return key(version)[0] == key(comparator[1:])[0] and key(version) >= key(
+                comparator[1:]
+            )
+        return version == comparator
+
+    def registry(directory, command, package, *fields, **kwargs):
+        if package == "parent@1.0.0":
+            value = {"dependencies": {"launch-editor": parent}}
+        elif fields == ("versions", "--json"):
+            value = published
+        else:
+            assert fields == ("version", "--json")
+            found = [
+                version
+                for version in published or ["2.14.1", "3.0.0"]
+                if "-" not in version
+                and all(matches(version, c) for c in package.split("@", 1)[1].split())
+            ]
+            value = max(found, key=key) if found else []
+        return SimpleNamespace(
+            returncode=1 if value is None else 0, stdout=json.dumps(value)
+        )
+
+    fn = ENGINE["describe_pnpm_fixes"]
+    monkeypatch.setitem(fn.__globals__, "run", registry)
+    monkeypatch.setitem(
+        fn.__globals__, "valid_snapshot", lambda _: (b"{}", files, {}, {})
+    )
+    monkeypatch.setitem(fn.__globals__, "restore_invalid_state", lambda *a, **k: False)
+    data["vulnerabilities"]["launch-editor"]["via"][0]["patchedRange"] = ">=2.14.2"
+    fn(tmp_path, data, files, [], float("inf"), {})
+    assert CHOICES["candidates"](data) == (
+        [{"name": "launch-editor", "from": "2.14.1", "to": expected}]
+        if expected
+        else []
+    )
 
 
 def test_mixed_report_places_folded_evidence_immediately_under_eligible_row():
