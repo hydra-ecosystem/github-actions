@@ -28,6 +28,7 @@ REPAIR_CHOICES = runpy.run_path(str(Path(__file__).parents[1] / "repair_choices.
 TOOLCHAIN_PROPOSAL = runpy.run_path(str(Path(__file__).parents[1] / "node_proposal.py"))
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "moderate": 2, "low": 3, "info": 4}
+MAX_REPAIR_PATCHES = 50
 DIRECTORY_PATTERN = re.compile(r"[A-Za-z0-9_./ -]+")
 NPM_AUDIT_INCLUDES = (
     "--include=prod",
@@ -1222,6 +1223,30 @@ def describe_pnpm_fixes(
             return None
         return {v for v in values if re.fullmatch(r"\d+\.\d+\.\d+", v)}
 
+    def includes(name: str, expression: str, version: str) -> bool:
+        return any(
+            published(f"{name}@{version} {alternative.strip()}") == {version}
+            for alternative in expression.split("||")
+        )
+
+    def newer_patches(name: str) -> set[str]:
+        """List the published patches that could repair an exact override."""
+        current = stable_version(
+            overrides.get(name) if isinstance(overrides, dict) else None
+        )
+        if current is None:
+            return set()
+        values = query(name, "versions")
+        found = {
+            value
+            for value in (values if isinstance(values, list) else [])
+            if (version := stable_version(value)) is not None
+            and version[:2] == current[:2]
+            and version > current
+        }
+        # Each version costs registry lookups. Keep the audit within its budget.
+        return found if len(found) <= MAX_REPAIR_PATCHES else set()
+
     for name, vulnerability in data["vulnerabilities"].items():
         vulnerability["fixAvailable"] = False
         for detail in vulnerability["via"]:
@@ -1244,11 +1269,7 @@ def describe_pnpm_fixes(
                 # pnpm may return only the latest match for a range. Verify
                 # every affected exact version against the range independently.
                 if affected_versions and all(
-                    any(
-                        published(f"{name}@{version} {alternative.strip()}")
-                        == {version}
-                        for alternative in vulnerable_range.split("||")
-                    )
+                    includes(name, vulnerable_range, version)
                     for version in sorted(affected_versions)
                 ):
                     detail["_verifiedVulnerableVersions"] = sorted(affected_versions)
@@ -1266,6 +1287,13 @@ def describe_pnpm_fixes(
                     f"No published stable patch matches registry range `{patched}`."
                 )
                 continue
+            # A newer release can hide an older patch from a range lookup.
+            repairs = {
+                version
+                for version in sorted(newer_patches(name))
+                if includes(name, patched, version)
+            }
+            patches |= repairs
             # Candidate selection needs the same verified publication set that
             # the audit report used. Keep this evidence internal; the normal
             # report continues to use fixStatus/fixVersion below.
@@ -1307,6 +1335,10 @@ def describe_pnpm_fixes(
                         for matches in intersections
                         if matches is not None
                         for version in matches
+                    } | {
+                        version
+                        for version in sorted(repairs)
+                        if includes(name, constraint, version)
                     }
                     if not parent_patches:
                         blocked.append(f"`{parent}` requires `{name} {constraint}`")
