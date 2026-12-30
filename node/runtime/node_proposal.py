@@ -1,6 +1,7 @@
 """Prepare and publish narrowly scoped, same-major Node security updates."""
 
 import argparse
+import hashlib
 import json
 import re
 import runpy
@@ -9,6 +10,7 @@ from pathlib import Path
 
 CONFIGURATION = runpy.run_path(str(Path(__file__).with_name("configuration.py")))
 SECURITY = runpy.run_path(str(Path(__file__).with_name("node_security.py")))
+MANAGER = runpy.run_path(str(Path(__file__).with_name("manager_proposal.py")))
 MAX_PLAN_BYTES = 262144
 
 
@@ -121,7 +123,11 @@ def read_plan(path):
             max_bytes=MAX_PLAN_BYTES,
         )
     if (
-        set(plan) != {"schema_version", "directory", "version", "changes", "message"}
+        set(plan)
+        not in (
+            {"schema_version", "directory", "version", "changes", "message"},
+            {"schema_version", "directory", "version", "changes", "message", "manager"},
+        )
         or plan["schema_version"] != 1
     ):
         raise ValueError("Invalid Node update plan")
@@ -134,10 +140,35 @@ def read_plan(path):
             or any(not isinstance(value, str) for value in change.values())
         ):
             raise ValueError("Invalid Node update change")
+    if "manager" in plan and (
+        not isinstance(plan["manager"], dict)
+        or set(plan["manager"])
+        != {"before", "after", "configuration", "sources", "inputs"}
+        or any(
+            not isinstance(plan["manager"].get(key), str) for key in ("before", "after")
+        )
+    ):
+        raise ValueError("Invalid manager update proposal")
     return plan
 
 
+def plan_digest(plan):
+    return hashlib.sha256(
+        json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def verify_seal(plan, record):
+    digest = record.get("toolchain_plan_sha256")
+    if (digest is not None and digest != plan_digest(plan)) or (
+        "manager" in plan and digest is None
+    ):
+        raise ValueError("Toolchain update plan differs from sealed evidence")
+
+
 def verify_candidate(root, plan):
+    directory, _ = local_project(root)
+    MANAGER["verify_candidate"](directory, plan.get("manager"))
     for change in plan["changes"]:
         path = root / change["path"]
         if (
@@ -152,6 +183,7 @@ def publish(root, plan):
     directory, _ = local_project(root)
     if plan["directory"] != directory.relative_to(root).as_posix():
         raise ValueError("Node proposal directory differs from the checked-out project")
+    MANAGER["verify_source"](root, directory, plan.get("manager"))
     if not plan["changes"]:
         return ""
     target = plan["version"]
@@ -163,10 +195,14 @@ def publish(root, plan):
     expected = declaration_changes(root, directory, target)
     if not expected or plan["changes"] != expected:
         raise ValueError("Node proposal edits do not match the permitted declarations")
-    write_changes(root, plan)
-    subprocess.run(
-        ["git", "add", "--", *[c["path"] for c in expected]], cwd=root, check=True
-    )
+    try:
+        write_changes(root, plan)
+        subprocess.run(
+            ["git", "add", "--", *[c["path"] for c in expected]], cwd=root, check=True
+        )
+    except (OSError, subprocess.SubprocessError):
+        write_changes(root, plan, restore=True)
+        raise
     return target
 
 
@@ -175,9 +211,14 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--github-env", type=Path, required=True)
     args = parser.parse_args()
-    target = publish(Path.cwd().resolve(), read_plan(args.plan))
+    plan = read_plan(args.plan)
+    target = publish(Path.cwd().resolve(), plan)
     with args.github_env.open("a") as output:
         output.write(f"NODE_UPDATE_VERSION={target}\n")
+        proposal = plan.get("manager")
+        output.write(
+            f"MANAGER_UPDATE_TARGET={proposal['after'].split('+', 1)[0] if proposal else ''}\n"
+        )
 
 
 if __name__ == "__main__":
