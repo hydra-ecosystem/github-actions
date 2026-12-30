@@ -93,6 +93,55 @@ def test_node_declaration_push_refreshes_the_open_security_proposal(tmp_path, pa
     assert result["validate_main"] and result["security"] and result["refresh_only"]
 
 
+def test_selected_project_package_json_push_refreshes_existing_proposal_only(tmp_path):
+    config = setup(tmp_path, {"security": [], "upgrades": []}, "security-only")
+    result = COORDINATION["plan"](
+        tmp_path,
+        config,
+        {"maintenance": {"mode": "security-only"}},
+        "push",
+        {"repository": {"default_branch": "main"}, "ref": "refs/heads/main"},
+        "auto",
+        [
+            {
+                "number": 53,
+                "headRefName": BRANCHES["upgrades"],
+                "isCrossRepository": False,
+            }
+        ],
+        changed_paths=["app/package.json"],
+        directory="app",
+    )
+    assert result["validate_main"] is True
+    assert result["refresh_only"] is True
+    assert result["upgrades_pr"] == "53" and result["upgrades"] is True
+    assert result["security_pr"] == "" and result["security"] is False
+
+
+def test_other_project_package_json_push_does_not_refresh_selected_project(tmp_path):
+    config = setup(tmp_path, {"security": [], "upgrades": []}, "security-only")
+    result = COORDINATION["plan"](
+        tmp_path,
+        config,
+        {"maintenance": {"mode": "security-only"}},
+        "push",
+        {"repository": {"default_branch": "main"}, "ref": "refs/heads/main"},
+        "auto",
+        [
+            {
+                "number": 53,
+                "headRefName": BRANCHES["upgrades"],
+                "isCrossRepository": False,
+            }
+        ],
+        changed_paths=["other/package.json"],
+        directory="app",
+    )
+    assert result["validate_main"] is False
+    assert result["refresh_only"] is True
+    assert result["upgrades"] is False
+
+
 def test_adoption_rejects_an_unresolved_legacy_proposal(tmp_path):
     config = setup(tmp_path, {"security": [], "upgrades": []})
     with pytest.raises(ValueError, match="Merge or close the legacy"):
@@ -401,4 +450,8 @@ def test_coordinator_separates_project_execution_from_write_credentials():
         assert job["with"]["proposal-kind"] == kind
     caller = yaml.safe_load((ROOT / "node/coordinated-caller.yml").read_text())
     assert caller["on"]["push"]["paths"] == COORDINATION["PUSH_PATHS"]
+    contract = json.loads((ROOT / "node/contract.json").read_text())
+    assert (
+        contract["coordinated_maintenance"]["push_paths"] == COORDINATION["PUSH_PATHS"]
+    )
     assert caller["concurrency"]["cancel-in-progress"] is False

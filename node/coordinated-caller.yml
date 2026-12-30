@@ -17,6 +17,7 @@ name: Node dependency maintenance
     paths:
     - '**/pnpm-lock.yaml'
     - '**/package-lock.json'
+    - '**/package.json'
     - '.github/node-maintenance.json'
     - '**/.nvmrc'
     - '**/.node-version'

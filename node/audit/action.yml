@@ -70,6 +70,8 @@ runs:
     shell: bash
   - name: Read the sealed prepared toolchain
     if: ${{ inputs.operation == 'check-prepared' }}
+    env:
+      NODE_DEFAULTS_API_TOKEN: ${{ github.token }}
     shell: bash
     run: python "$GITHUB_ACTION_PATH/../runtime/templates/dependency_audit.py" --directory "$NPM_PROJECT" --report "$RUNNER_TEMP/dependency-audit-pr.md" --check-prepared --node-update "$RUNNER_TEMP/node-audit-node-update.json" --github-env "$GITHUB_ENV"
   - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
