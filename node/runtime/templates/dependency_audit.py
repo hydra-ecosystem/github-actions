@@ -27,6 +27,8 @@ HISTORY = runpy.run_path(str(Path(__file__).parents[1] / "history.py"))
 REPAIR_CHOICES = runpy.run_path(str(Path(__file__).parents[1] / "repair_choices.py"))
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "moderate": 2, "low": 3, "info": 4}
+MAX_REPAIR_PATCHES = 50
+REPAIR_LOOKUP_SECONDS = 120
 DIRECTORY_PATTERN = re.compile(r"[A-Za-z0-9_./ -]+")
 NPM_AUDIT_INCLUDES = (
     "--include=prod",
@@ -176,6 +178,14 @@ def stable_version(value: object) -> tuple[int, int, int] | None:
         return None
     major, minor, patch = value.split(".")
     return int(major), int(minor), int(patch)
+
+
+def range_alternatives(expression: str) -> list[str]:
+    """Split a range into parts that remain valid beside another comparator."""
+    return [
+        re.sub(r"^(\S+)\s+-\s+(\S+)$", r">=\1 <=\2", alternative.strip())
+        for alternative in expression.split("||")
+    ]
 
 
 def stable_manifest_minimum(value: object) -> tuple[int, int, int] | None:
@@ -796,7 +806,7 @@ def fix_security(
                 applied["vulnerabilities"].setdefault(name, {"via": []})["via"].append(
                     {
                         "patchedRange": " || ".join(
-                            f"{version} {arm.strip()}" for arm in patched.split("||")
+                            f"{version} {arm}" for arm in range_alternatives(patched)
                         ),
                         "nodes": [specifier],
                     }
@@ -1164,15 +1174,16 @@ def describe_pnpm_fixes(
             if isinstance(reference, str):
                 parents.setdefault(name, []).append((parent, reference))
 
-    def query(package: str, *fields: str) -> object:
+    # Repair lookups must leave time for the audits that share this deadline.
+    repair_seconds = float(REPAIR_LOOKUP_SECONDS)
+
+    def query(package: str, *fields: str, limit: float = deadline) -> object:
         key = (package, fields)
         if key not in cache:
             snapshot = valid_snapshot(directory)
             if snapshot is None or bypassed_pnpm_pin(snapshot):
                 return None
-            result = run(
-                directory, "view", package, *fields, "--json", deadline=deadline
-            )
+            result = run(directory, "view", package, *fields, "--json", deadline=limit)
             if snapshot is None or restore_invalid_state(
                 directory,
                 snapshot,
@@ -1199,12 +1210,55 @@ def describe_pnpm_fixes(
                 )
         return cache[key]
 
-    def published(specifier: str) -> set[str] | None:
-        value = query(specifier, "version")
+    def published(specifier: str, limit: float = deadline) -> set[str] | None:
+        value = query(specifier, "version", limit=limit)
         values = [value] if isinstance(value, str) else value
         if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
             return None
         return {v for v in values if re.fullmatch(r"\d+\.\d+\.\d+", v)}
+
+    def includes(
+        name: str, expression: str, version: str, limit: float = deadline
+    ) -> bool:
+        return any(
+            published(f"{name}@{version} {alternative}", limit) == {version}
+            for alternative in range_alternatives(expression)
+        )
+
+    def matching_repairs(
+        name: str, expression: str, versions: set[str] | None = None
+    ) -> set[str]:
+        """Check repair versions, lowest first, until the lookup time is spent."""
+        nonlocal repair_seconds
+        started = time.monotonic()
+        limit = min(deadline, started + repair_seconds)
+        if versions is None:
+            versions = newer_patches(name, limit) if started < limit else set()
+        found = set()
+        for version in sorted(versions, key=lambda v: tuple(map(int, v.split(".")))):
+            if time.monotonic() >= limit:
+                break
+            if includes(name, expression, version, limit):
+                found.add(version)
+        repair_seconds -= time.monotonic() - started
+        return found
+
+    def newer_patches(name: str, limit: float) -> set[str]:
+        """List the published patches that could repair an exact override."""
+        current = stable_version(
+            overrides.get(name) if isinstance(overrides, dict) else None
+        )
+        if current is None:
+            return set()
+        values = query(name, "versions", limit=limit)
+        found = {
+            value
+            for value in (values if isinstance(values, list) else [])
+            if (version := stable_version(value)) is not None
+            and version[:2] == current[:2]
+            and version > current
+        }
+        return found if len(found) <= MAX_REPAIR_PATCHES else set()
 
     for name, vulnerability in data["vulnerabilities"].items():
         vulnerability["fixAvailable"] = False
@@ -1228,11 +1282,7 @@ def describe_pnpm_fixes(
                 # pnpm may return only the latest match for a range. Verify
                 # every affected exact version against the range independently.
                 if affected_versions and all(
-                    any(
-                        published(f"{name}@{version} {alternative.strip()}")
-                        == {version}
-                        for alternative in vulnerable_range.split("||")
-                    )
+                    includes(name, vulnerable_range, version)
                     for version in sorted(affected_versions)
                 ):
                     detail["_verifiedVulnerableVersions"] = sorted(affected_versions)
@@ -1250,6 +1300,9 @@ def describe_pnpm_fixes(
                     f"No published stable patch matches registry range `{patched}`."
                 )
                 continue
+            # A newer release can hide an older patch from a range lookup.
+            repairs = matching_repairs(name, patched)
+            patches |= repairs
             # Candidate selection needs the same verified publication set that
             # the audit report used. Keep this evidence internal; the normal
             # report continues to use fixStatus/fixVersion below.
@@ -1279,9 +1332,9 @@ def describe_pnpm_fixes(
                     continue
                 checked_parents.append(f"{parent} declares {name}: {constraint}")
                 intersections = [
-                    published(f"{name}@{parent_range.strip()} {patch_range.strip()}")
-                    for parent_range in constraint.split("||")
-                    for patch_range in patched.split("||")
+                    published(f"{name}@{parent_range} {patch_range}")
+                    for parent_range in range_alternatives(constraint)
+                    for patch_range in range_alternatives(patched)
                 ]
                 if any(versions is None for versions in intersections):
                     unknown = True
@@ -1291,7 +1344,7 @@ def describe_pnpm_fixes(
                         for matches in intersections
                         if matches is not None
                         for version in matches
-                    }
+                    } | matching_repairs(name, constraint, repairs)
                     if not parent_patches:
                         blocked.append(f"`{parent}` requires `{name} {constraint}`")
                     compatible_patches = (
@@ -1306,9 +1359,9 @@ def describe_pnpm_fixes(
             override_patches = None
             if isinstance(override, str):
                 intersections = [
-                    published(f"{name}@{local_range.strip()} {patch_range.strip()}")
-                    for local_range in override.split("||")
-                    for patch_range in patched.split("||")
+                    published(f"{name}@{local_range} {patch_range}")
+                    for local_range in range_alternatives(override)
+                    for patch_range in range_alternatives(patched)
                 ]
                 if any(matches is None for matches in intersections):
                     unknown = True

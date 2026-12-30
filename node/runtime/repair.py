@@ -304,12 +304,14 @@ def verified_targets(directory, before, snapshot, items, deadline, age):
                 continue
             allowed = False
             for alternative in (
-                constraint.split("||") if isinstance(constraint, str) else []
+                ENGINE["range_alternatives"](constraint)
+                if isinstance(constraint, str)
+                else []
             ):
                 result = ENGINE["run"](
                     directory,
                     "view",
-                    f"{item['name']}@{alternative.strip()} {item['to']}",
+                    f"{item['name']}@{alternative} {item['to']}",
                     "version",
                     "--json",
                     deadline=deadline,
