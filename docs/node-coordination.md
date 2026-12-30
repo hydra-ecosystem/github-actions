@@ -71,14 +71,21 @@ The push trigger watches only these paths:
 paths:
 - '**/pnpm-lock.yaml'
 - '**/package-lock.json'
+- '**/package.json'
 - '.github/node-maintenance.json'
+- '**/.nvmrc'
+- '**/.node-version'
 ```
 
-Stable lockfile patterns follow a project when its directory changes without
-requiring the action to rewrite its own caller. A read-only precheck ignores
-lockfile changes outside the selected project. A configuration change always
-checks the newly selected project. Unrelated source and documentation pushes do
-not trigger maintenance. Other project CI remains responsible for those changes.
+The lockfile and `package.json` patterns cover the repository. The planner
+checks only the selected project's package files and ignores changes in other
+projects. A configuration change always checks the newly selected project.
+Existing coordinated callers must add `**/package.json` to their `push.paths`
+when they update the caller template. This lets a manager-only merge start a
+refresh of an existing proposal. Without this caller update, a `package.json`
+only merge does not trigger coordinated maintenance. Other source and
+documentation pushes do not trigger maintenance. Other project CI remains
+responsible for those changes.
 
 Every relevant push runs a frozen install, complete audit, and `validationScript`
 against committed dependencies, even if no proposal remains open. This validation
@@ -104,8 +111,10 @@ that refresh to create a replacement.
 Pending triggers queue instead of replacing each other. GitHub permits up to
 100 pending runs with `queue: max`; beyond that, additional runs are canceled.
 Each run checks the latest default branch rather than its older event revision.
-A stale run fails rather than claiming its result applies to newer code. Rerun
-manually if a newer change did not match the push paths.
+A stale run fails rather than claiming its result applies to newer code. The next
+push run compares only its own changes, so it can skip the refresh that the stale
+run did not finish. If a newer change did not affect the selected project, rerun
+the failed run to refresh the open proposals.
 
 There is no mandatory merge gate: someone can merge both PRs before a refresh
 finishes. The push run detects installation or project-check failures afterward;

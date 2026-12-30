@@ -46,8 +46,9 @@ require separate authorization.
 
 Both examples use a ten-day release cooldown. The basic setup follows your
 supported project toolchain. The [shared defaults](defaults/node-maintenance.json)
-require Node 24 and pnpm 11.21.0 or npm 11.9.0. Local overrides remain valid;
-conflicting declarations fail preflight and update the repository's reusable
+select Node 24 and pnpm 11.21.0 or npm 11.9.0. Configured newer supported npm/pnpm
+targets produce same-manager update proposals. Local overrides remain valid;
+unsupported or conflicting declarations fail preflight and update the repository's reusable
 configuration issue. See the [setup guide](docs/node-maintenance.md) and
 [scheduling guide](docs/audit-schedules.md).
 

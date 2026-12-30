@@ -53,6 +53,9 @@ jobs:
           manager: npm
           version: 11.9.0
         - node: '22'
+          manager: npm
+          version: 11.21.0
+        - node: '22'
           manager: pnpm
           version: 11.20.0
         - node: '22'
@@ -64,6 +67,9 @@ jobs:
         - node: '24'
           manager: npm
           version: 11.9.0
+        - node: '24'
+          manager: npm
+          version: 11.21.0
         - node: '24'
           manager: pnpm
           version: 11.20.0
@@ -111,6 +117,19 @@ jobs:
         TEST_VERSION: ${{ matrix.version }}
       run: python node/tests/verify_node_project.py --node "$TEST_NODE" --manager
         "$TEST_MANAGER" --version "$TEST_VERSION"
+    - name: Verify configured manager transitions
+      if: ${{ (matrix.manager == 'npm' && matrix.version == '11.21.0') || (matrix.manager == 'pnpm' && matrix.version == '11.28.5') }}
+      env:
+        TEST_MANAGER: ${{ matrix.manager }}
+        TEST_VERSION: ${{ matrix.version }}
+        npm_config_ignore_scripts: 'true'
+        pnpm_config_ignore_scripts: 'true'
+        npm_config_ignore_pnpmfile: 'true'
+        pnpm_config_ignore_pnpmfile: 'true'
+        npm_config_lockfile_only: 'true'
+        pnpm_config_lockfile_only: 'true'
+        npm_config_package_lock_only: 'true'
+      run: python node/tests/verify_manager_targets.py --manager "$TEST_MANAGER" --version "$TEST_VERSION"
     - name: Verify a Docusaurus production build
       if: ${{ matrix.node == '24' && matrix.manager == 'pnpm' && matrix.version ==
         '11.28.5' }}
