@@ -15,6 +15,7 @@ BRANCHES = {
 PUSH_PATHS = [
     "**/pnpm-lock.yaml",
     "**/package-lock.json",
+    "**/package.json",
     ".github/node-maintenance.json",
     "**/.nvmrc",
     "**/.node-version",
@@ -45,7 +46,7 @@ def plan(
         ".github/node-maintenance.json",
         *[
             (Path(directory) / name).as_posix()
-            for name in ("pnpm-lock.yaml", "package-lock.json")
+            for name in ("pnpm-lock.yaml", "package-lock.json", "package.json")
         ],
     }
     for parent in (root / directory, *(root / directory).parents):
@@ -97,7 +98,7 @@ def main():
     selected = None
     try:
         config = PROJECT["CONFIGURATION"]["load_configuration"](root, sources)
-        directory, selected = PROJECT["project"](root, config=config)
+        directory, selected = PROJECT["project"](root, config=config, planning=True)
         event = PROJECT["SCHEDULING"]["event_payload"](os.environ["GITHUB_EVENT_PATH"])
         event["ref"] = os.environ.get("GITHUB_REF", event.get("ref"))
         repo = event["repository"]["full_name"]

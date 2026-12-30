@@ -435,8 +435,23 @@ def check_caller(root, config, selected, github, default_branch="main"):
             **expected_push,
             "paths": [*expected_push["paths"], "**/.nvmrc", "**/.node-version"],
         }
-        # Released callers remain valid; new callers also refresh after Node pins merge.
-        if events.get("push") not in (expected_push, node_push):
+        package_paths = [
+            "**/pnpm-lock.yaml",
+            "**/package-lock.json",
+            "**/package.json",
+            ".github/node-maintenance.json",
+        ]
+        node_package_push = {
+            "branches": [default_branch],
+            "paths": [*package_paths, "**/.nvmrc", "**/.node-version"],
+        }
+        # Released callers remain valid; updated callers also refresh after
+        # manager-only package.json changes.
+        if events.get("push") not in (
+            expected_push,
+            node_push,
+            node_package_push,
+        ):
             raise ValueError(
                 "Coordinated caller requires the default-branch dependency path filters"
             )
