@@ -429,7 +429,10 @@ def test_fresh_security_resolution_is_isolated_and_restores_failures(
         if args[0] == "audit":
             return subprocess.CompletedProcess(command, 1, "5 advisories remain", "")
         assert (cwd / "pnpm-lock.yaml").exists()
-        assert args[:3] == ["update", "--no-save", "child"]
+        assert args[:2] == ["install", "--no-frozen-lockfile"]
+        # Only the vulnerable record is removed for a new resolution.
+        locked = yaml.safe_load((project / "pnpm-lock.yaml").read_text())["packages"]
+        assert not any(key.startswith("child@1.0.0") for key in locked)
         assert "--ignore-scripts" in args and "--force" not in args
         assert "--config.optimistic-repeat-install=false" in args
         modules = Path(
@@ -711,7 +714,10 @@ def test_security_resolution_uses_verified_published_patch(
             elif args[1] == "child@~4.2.0 >=4.2.1":
                 value = []
             return subprocess.CompletedProcess(command, code, json.dumps(value), "")
-        assert args[:3] == ["update", "--no-save", "child"]
+        assert args[:2] == ["install", "--no-frozen-lockfile"]
+        # Only the vulnerable record is removed for a new resolution.
+        locked = yaml.safe_load((project / "pnpm-lock.yaml").read_text())["packages"]
+        assert not any(key.startswith("child@4.2.0") for key in locked)
         assert "--ignore-scripts" in args
         exclusions = yaml.safe_load(workspace.read_bytes())["minimumReleaseAgeExclude"]
         assert "child@4.2.1" not in exclusions
@@ -752,9 +758,9 @@ def test_security_resolution_uses_verified_published_patch(
     assert commands.index(
         ["audit", "--fix=update", "--audit-level", "info", "--ignore-scripts"]
     ) < next(
-        (i for i, args in enumerate(commands) if args[0] == "update"), len(commands)
+        (i for i, args in enumerate(commands) if args[0] == "install"), len(commands)
     )
-    assert any(args[0] == "update" for args in commands) is (metadata == "published")
+    assert any(args[0] == "install" for args in commands) is (metadata == "published")
 
 
 @pytest.mark.parametrize("fix_exit", [0, 1])
@@ -1009,7 +1015,10 @@ def test_security_resolution_retains_verified_already_applied_patch(
             elif metadata == "unrelated-target":
                 value = "2.0.0" if args[1] == "child@>=2.0.0" else []
             return subprocess.CompletedProcess(command, code, json.dumps(value), "")
-        assert args[:3] == ["update", "--no-save", "child"]
+        assert args[:2] == ["install", "--no-frozen-lockfile"]
+        # Only the vulnerable record is removed for a new resolution.
+        locked = yaml.safe_load((project / "pnpm-lock.yaml").read_text())["packages"]
+        assert not any(key.startswith("child@1.0.0") for key in locked)
         exclusions = yaml.safe_load(workspace.read_bytes())["minimumReleaseAgeExclude"]
         assert ("child@1.0.1" in exclusions) == retained
         lockfile.write_bytes(before[1]["pnpm-lock.yaml"])
