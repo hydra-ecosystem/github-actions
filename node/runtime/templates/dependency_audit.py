@@ -752,6 +752,54 @@ def audit(directory: Path, *, deadline: float | None = None) -> dict | str:
     return data
 
 
+def keep_unmoved_direct_ranges(directory: Path, before) -> None:
+    """Restore direct ranges that pnpm rewrote without moving the package.
+
+    `pnpm audit --fix=update` can raise an unaffected direct range to its locked
+    version. Security-only maintenance would then discard every fix.
+    """
+    after = valid_snapshot(directory)
+    if after is None or after[0] == before[0]:
+        return
+    manifest = copy.deepcopy(after[2])
+    old_lock = before[1]["pnpm-lock.yaml"].decode()
+    new_lock = after[1]["pnpm-lock.yaml"].decode()
+    for section in ("dependencies", "devDependencies", "optionalDependencies"):
+        for name, specifier in before[2].get(section, {}).items():
+            proposed = manifest.get(section, {}).get(name)
+            if proposed in (None, specifier):
+                continue
+            floors = [stable_manifest_minimum(item) for item in (specifier, proposed)]
+            # Leave a lowered range for the regression guard to reject and report.
+            if None not in floors and floors[1] < floors[0]:
+                continue
+            references = [
+                (direct_reference(snapshot, section, name) or {}).get("version")
+                for snapshot in (before, after)
+            ]
+            entry = re.compile(
+                rf"\n      '?{re.escape(name)}'?:\n        specifier: [^\n]+"
+            )
+            original = entry.search(old_lock)
+            if (
+                None in references
+                or len({version.split("(", 1)[0] for version in references}) != 1
+                or original is None
+            ):
+                continue
+            # Edit the text so pnpm's own lockfile formatting is kept.
+            new_lock = entry.sub(lambda _: original[0], new_lock, count=1)
+            manifest[section][name] = specifier
+    if manifest == after[2]:
+        return
+    (directory / "package.json").write_bytes(
+        before[0]
+        if manifest == before[2]
+        else (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode()
+    )
+    (directory / "pnpm-lock.yaml").write_text(new_lock)
+
+
 def fix_security(
     directory: Path,
     deadline: float,
@@ -772,6 +820,8 @@ def fix_security(
             "--ignore-scripts",
             deadline=deadline,
         )
+        if snapshot is not None:
+            keep_unmoved_direct_ranges(directory, snapshot)
         current = valid_snapshot(directory)
         diagnostics = notes if notes is not None else []
         metadata_cache = cache if cache is not None else {}
