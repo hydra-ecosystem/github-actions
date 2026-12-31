@@ -547,6 +547,98 @@ def test_history_rejects_mismatched_trigger_or_checkout(sealed_history, mismatch
         engine["verify_history"](locator, **arguments)
 
 
+@pytest.mark.parametrize("footer", ["footer", "f" * 3000])
+@pytest.mark.parametrize("kind", ["security", "upgrades"])
+def test_locate_history_fits_the_exact_published_description(
+    sealed_history, tmp_path, monkeypatch, footer, kind
+):
+    engine, record, _, locator, _, _ = sealed_history
+    findings = {
+        f"child-{index:03}": {
+            "severity": "high",
+            "range": "<1.0.1",
+            "fixAvailable": True,
+            "via": [
+                {
+                    "url": f"https://github.com/advisories/GHSA-{index}",
+                    "title": "Detailed advisory title " * 20,
+                    "severity": "high",
+                    "range": "<1.0.1",
+                    "_verifiedPatchedVersions": ["1.0.1"],
+                    "_verifiedRepairVersions": ["1.0.1"],
+                    "_repairFrom": "1.0.0",
+                }
+            ],
+        }
+        for index in range(400)
+    }
+    audit = {
+        "package_manager": "pnpm",
+        "metadata": {"vulnerabilities": {"high": len(findings)}},
+        "vulnerabilities": findings,
+    }
+    choices = engine["REPAIR_CHOICES"]["candidates"](audit)
+    assert len(choices) == 20
+    package_report = engine["format_audit_summary"](
+        audit, audit, "pnpm", repair_options=choices
+    )
+    lock = {"packages": {}, "snapshots": {}}
+    record.update(before=audit, after=audit, package_report=package_report)
+    original = (
+        "**0 dependency updates · 0 security fixes · Validation pending**\n\n"
+        "## Platform security\n\nNo platform upgrade is proposed.\n\n"
+        f"## Package security\n\n{package_report}\n\n"
+        "<details>\n<summary>Full before/after pnpm audit</summary>\n\n"
+        f"{engine['format_audit'](audit, lock)}\n\n</details>\n\n"
+        "<details>\n<summary>Run configuration and audit evidence</summary>\n\n"
+        f"Fingerprints.\n\n</details>\n\n{engine['history_marker'](record)}\n"
+    )
+    project = tmp_path / "app"
+    project.mkdir()
+    (project / "package.json").write_text('{"name":"app"}\n')
+    (project / "package-lock.json").write_text('{"lockfileVersion":3}\n')
+    report = tmp_path / "dependency-audit-pr.md"
+    report.write_text(original)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    monkeypatch.setenv("VALIDATION_PASSED", "true")
+    monkeypatch.setenv("PR_FOOTER", footer)
+    monkeypatch.setenv("PROPOSAL_KIND", kind)
+    monkeypatch.setitem(
+        engine["main"].__globals__, "locate_current_history", lambda *a, **k: locator
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "dependency_audit.py",
+            "--directory=app",
+            f"--report={report}",
+            "--locate-history",
+            f"--trusted-workflow-sha={'d' * 40}",
+            "--artifact-prefix=node-security",
+            f"--github-env={tmp_path / 'environment'}",
+        ],
+    )
+
+    engine["main"]()
+
+    # Reproduce the footer and controls that publish.sh adds afterwards.
+    published = f"{report.read_text()}\n{footer}\n"
+    if kind == "security":
+        published = engine["REPAIR_CHOICES"]["layout"](
+            published,
+            engine["REPAIR_CHOICES"]["render"](choices, head="a" * 40, base="b" * 40),
+        )
+    assert 65536 - 1000 < len(published) <= 65536
+    assert "**Shortened report.**" in published
+    assert "`node-security-report` artifact" in published
+    assert "more packages are not shown** (" in published
+    assert "Validation passed" in published.partition("\n")[0]
+    assert published.count("- [ ] Allow `") == (20 if kind == "security" else 0)
+    assert "node-audit-history" not in published
+
+
 @pytest.mark.parametrize("with_choices", [False, True])
 @pytest.mark.parametrize("verification_failure", [False, True])
 def test_locate_history_omits_opaque_record_from_human_report(
