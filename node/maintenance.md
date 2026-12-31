@@ -35,9 +35,13 @@ regenerate every dependency. It rebuilds only verified vulnerable package and
 snapshot records, retaining parent references and all other locked records.
 This prevents a shared parent's stale snapshot from replacing a resolved patch.
 A package name with both safe and vulnerable locked
-versions is not targeted, because that command would also update the safe
-instances. The final audit and unrelated-change guard still decide whether the
-proposal can be retained.
+versions is not targeted. The final audit and unrelated-change guard still decide
+whether the proposal can be retained.
+
+If a security-only pnpm proposal has confirmed fixes and an unrelated change, the
+engine restores the original files and tries once more. The second attempt
+refreshes only the verified packages and skips `pnpm audit --fix=update`. The
+engine discards the proposal if the second attempt also has an unrelated change.
 
 Node runtime updates use Node's official release index, independently of package
 advisory counts. A Node-only security update can therefore open a PR when no npm
