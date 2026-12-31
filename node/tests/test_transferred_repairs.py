@@ -269,7 +269,10 @@ def test_fresh_security_resolution_is_isolated_and_restores_failures(
         if args[0] == "audit":
             return subprocess.CompletedProcess(command, 1, "5 advisories remain", "")
         assert (cwd / "pnpm-lock.yaml").exists()
-        assert args[:3] == ["update", "--no-save", "child"]
+        assert args[:2] == ["install", "--no-frozen-lockfile"]
+        # Only the vulnerable record is removed for a new resolution.
+        locked = yaml.safe_load((project / "pnpm-lock.yaml").read_text())["packages"]
+        assert not any(key.startswith("child@1.0.0") for key in locked)
         assert "--ignore-scripts" in args and "--force" not in args
         assert "--config.optimistic-repeat-install=false" in args
         modules = Path(
