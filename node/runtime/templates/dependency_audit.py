@@ -25,6 +25,7 @@ ADVISORY_NOTES = runpy.run_path(str(Path(__file__).parents[1] / "advisory_notes.
 NODE_RELEASES = runpy.run_path(str(Path(__file__).parents[1] / "node_releases.py"))
 HISTORY = runpy.run_path(str(Path(__file__).parents[1] / "history.py"))
 REPAIR_CHOICES = runpy.run_path(str(Path(__file__).parents[1] / "repair_choices.py"))
+PR_REPORT = runpy.run_path(str(Path(__file__).parents[1] / "pr_report.py"))
 TOOLCHAIN_PROPOSAL = runpy.run_path(str(Path(__file__).parents[1] / "node_proposal.py"))
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "moderate": 2, "low": 3, "info": 4}
@@ -1481,15 +1482,10 @@ def describe_pnpm_fixes(
             )
 
 
-def format_audit(data: dict | str, lock: dict) -> str:
-    if isinstance(data, str):
-        return data
+def audit_findings(data: dict, lock: dict) -> dict[str, str]:
+    """Render each affected package once, ordered by severity and name."""
     source = data.get("package_manager", "npm")
-    summary = ", ".join(
-        f"{level}: {count}"
-        for level, count in data["metadata"]["vulnerabilities"].items()
-    )
-    findings = []
+    rendered = {}
     for name, vulnerability in sorted(
         data.get("vulnerabilities", {}).items(),
         key=lambda item: (SEVERITY_ORDER.get(item[1]["severity"], 5), item[0]),
@@ -1506,11 +1502,11 @@ def format_audit(data: dict | str, lock: dict) -> str:
             fix = f"`{candidate['name']}@{candidate.get('version', 'unspecified')}`"
             if candidate.get("isSemVerMajor"):
                 fix += "; requires breaking changes; manual review"
-        findings.append(
+        findings = [
             f"- **{name}**: {vulnerability['severity']}; locked versions "
             f"`{versions(lock, vulnerability)}`; affected range "
             f"`{vulnerability['range']}`; {source} fix candidate {fix}."
-        )
+        ]
         for via in vulnerability.get("via", []):
             if isinstance(via, dict):
                 findings.append(
@@ -1526,15 +1522,44 @@ def format_audit(data: dict | str, lock: dict) -> str:
                 )
             else:
                 findings.append(f"  - Depends on affected `{via}` (see its entry).")
+        rendered[name] = "\n".join(findings)
+    return rendered
+
+
+def format_audit(data: dict | str, lock: dict) -> str:
+    if isinstance(data, str):
+        return data
+    source = data.get("package_manager", "npm")
+    summary = ", ".join(
+        f"{level}: {count}"
+        for level, count in data["metadata"]["vulnerabilities"].items()
+    )
     return (
         summary
         + "\n\n"
         + (
-            "\n".join(findings)
-            if findings
-            else f"No known vulnerabilities reported by {source}."
+            "\n".join(audit_findings(data, lock).values())
+            or f"No known vulnerabilities reported by {source}."
         )
     )
+
+
+def format_changed_before(before, after, before_lock, after_lock) -> str:
+    """Keep the original evidence only where the remaining findings differ."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return format_audit(before, before_lock)
+    original = audit_findings(before, before_lock)
+    remaining = audit_findings(after, after_lock)
+    changed = [
+        finding for name, finding in original.items() if remaining.get(name) != finding
+    ]
+    summary = format_audit(before, before_lock).partition("\n")[0]
+    if unchanged := len(original) - len(changed):
+        summary += (
+            f"\n\n{unchanged} affected package "
+            f"{'entry is' if unchanged == 1 else 'entries are'} unchanged and listed above."
+        )
+    return summary + "\n\n" + ("\n".join(changed) or "No original findings changed.")
 
 
 def format_remaining_audit(data: dict | str, lock: dict) -> str:
@@ -4122,7 +4147,7 @@ def prepare(
         + (
             "Before and after findings are unchanged.\n\n"
             if before_audit == after_audit
-            else f"### Before\n\n{before_audit}\n\n"
+            else f"### Before\n\n{format_changed_before(before, after, before_lock, after_lock)}\n\n"
         )
         + "</details>\n\n"
         "<details>\n<summary>Run configuration and audit evidence</summary>\n\n"
@@ -4543,9 +4568,8 @@ def main() -> None:
             output.write(
                 f"NODE_AUDIT_HISTORY_TRAILERS<<NODE_HISTORY_END\n{trailers}\nNODE_HISTORY_END\n"
             )
-            choices = REPAIR_CHOICES["candidates"](
-                history_record(sealed_report)["after"]
-            )
+            record = history_record(sealed_report)
+            choices = REPAIR_CHOICES["candidates"](record["after"])
             output.write(f"NODE_AUDIT_REPAIR_CHOICES={json.dumps(choices)}\n")
         text = HISTORY_PATTERN.sub("", sealed_report.decode(), count=1)
         heading, separator, tail = text.partition("\n")
@@ -4555,7 +4579,7 @@ def main() -> None:
             "Not run: separate prepared-candidate validation.",
             "Pending: separate prepared-candidate validation.",
         )
-        args.report.write_text(
+        text = (
             heading.replace(
                 "Validation pending",
                 "Validation passed" if passed else "Validation failed",
@@ -4567,6 +4591,22 @@ def main() -> None:
                 if passed
                 else "⚪ Upgrade validation failed or unavailable: **Node.js**",
                 1,
+            )
+        )
+        controls = REPAIR_CHOICES["render"](choices, head="0" * 40, base="0" * 40)
+        footer = os.environ.get("PR_FOOTER", "")
+
+        def published_length(body):
+            body += f"\n{footer}\n"
+            return len(REPAIR_CHOICES["layout"](body, controls) if controls else body)
+
+        args.report.write_text(
+            PR_REPORT["fit"](
+                text,
+                audit=record["after"],
+                package_report=record["package_report"],
+                artifact=f"{args.artifact_prefix or 'dependency-audit'}-report",
+                published_length=published_length,
             )
         )
         return
