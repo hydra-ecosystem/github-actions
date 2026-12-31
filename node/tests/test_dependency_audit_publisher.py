@@ -1407,15 +1407,11 @@ def test_prepared_validation_reconstructs_node_candidate_before_project_check(
         str(plan),
     ]
     namespace = engine["main"].__globals__
-    original_run_path = namespace["runpy"].run_path
-
-    def load_node_proposal(path, *args, **kwargs):
-        loaded = original_run_path(path, *args, **kwargs)
-        if str(path).endswith("node_proposal.py"):
-            loaded["SECURITY"]["latest_security_release"] = lambda _: "24.14.0"
-        return loaded
-
-    monkeypatch.setattr(namespace["runpy"], "run_path", load_node_proposal)
+    monkeypatch.setitem(
+        namespace["TOOLCHAIN_PROPOSAL"]["SECURITY"],
+        "latest_security_release",
+        lambda _: "24.14.0",
+    )
 
     def invoke(*args):
         monkeypatch.setattr(sys, "argv", [*command, *args])
