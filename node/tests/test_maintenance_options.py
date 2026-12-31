@@ -969,7 +969,7 @@ def test_security_only_rejects_unseparable_independent_direct_upgrade(
             value["importers"]["."]["dependencies"]["renderer"]["version"] = "1.3.0"
             lock_path.write_text(yaml.safe_dump(value))
             return subprocess.CompletedProcess(args, 1, "", "")
-        if args[0] == "update" and "--lockfile-only" in args:
+        if args[0] == "install" and "--lockfile-only" in args:
             value = yaml.safe_load(yaml.safe_dump(resolution_base))
             value["importers"]["."]["dependencies"]["renderer"]["version"] = "1.3.0"
             value["importers"]["."]["dependencies"]["unaffected"]["version"] = "1.1.0"
@@ -1001,6 +1001,81 @@ def test_security_only_rejects_unseparable_independent_direct_upgrade(
     assert helper["direct_versions"](final) == helper["direct_versions"](original)
     assert "resolved version changed during security-only maintenance" in report
     assert any(args[:2] == ("audit", "--fix=update") for args in calls)
+
+
+@pytest.mark.parametrize("fix_exit", [0, 1])
+@pytest.mark.parametrize("moved", [False, True])
+def test_security_only_keeps_confirmed_fixes_when_pnpm_changes_another_package(
+    site, monkeypatch, fix_exit, moved
+):
+    manifest_path = site / "package.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["dependencies"]["@scope/unaffected"] = "^1.0.0"
+    manifest_path.write_text(json.dumps(manifest, indent=4))
+    lock_path = site / "pnpm-lock.yaml"
+    lock = yaml.safe_load(lock_path.read_text())
+    lock["importers"]["."]["dependencies"]["@scope/unaffected"] = {
+        "specifier": "^1.0.0",
+        "version": "1.1.0",
+    }
+    lock["packages"]["@scope/unaffected@1.1.0"] = {}
+    lock_path.write_text(yaml.safe_dump(lock))
+    original = helper["valid_snapshot"](site)
+
+    def invoke(directory, *args, **kwargs):
+        if args[:2] == ("audit", "--fix=update"):
+            version = "1.2.0" if moved else "1.1.0"
+            changed = json.loads(manifest_path.read_text())
+            changed["dependencies"]["@scope/unaffected"] = f"^{version}"
+            manifest_path.write_text(json.dumps(changed, indent=2))
+            value = yaml.safe_load(lock_path.read_text())
+            direct = value["importers"]["."]["dependencies"]
+            direct["renderer"]["version"] = "1.3.0"
+            direct["@scope/unaffected"] = {
+                "specifier": f"^{version}",
+                "version": version,
+            }
+            value["packages"] = {
+                "renderer@1.3.0": {},
+                f"@scope/unaffected@{version}": {},
+            }
+            lock_path.write_text(yaml.safe_dump(value))
+            return subprocess.CompletedProcess(args, fix_exit, "", "")
+        if args[0] == "install" and "--lockfile-only" in args:
+            value = yaml.safe_load(lock_path.read_text())
+            assert "renderer@1.2.3" not in value["packages"]
+            direct = value["importers"]["."]["dependencies"]
+            direct["renderer"]["version"] = "1.3.0"
+            value["packages"]["renderer@1.3.0"] = {}
+            lock_path.write_text(yaml.safe_dump(value))
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def describe(directory, findings, *args, **kwargs):
+        for detail in findings["vulnerabilities"].get("renderer", {}).get("via", []):
+            detail["fixVersion"] = "1.3.0"
+            detail["_verifiedPatchedVersions"] = ["1.3.0"]
+            detail["_verifiedVulnerableVersions"] = ["1.2.3"]
+
+    responses = iter([_renderer_finding()])
+    for name, value in {
+        "run": invoke,
+        "audit": lambda *args, **kwargs: next(responses, _clear_finding()),
+        "describe_pnpm_fixes": describe,
+    }.items():
+        monkeypatch.setitem(helper["prepare"].__globals__, name, value)
+    report = helper["prepare"](site, maintenance_mode="security-only")
+    final = helper["valid_snapshot"](site)
+    assert "Discarded dependency changes" not in report
+    assert final[0] == original[0]
+    direct = yaml.safe_load(final[1]["pnpm-lock.yaml"])["importers"]["."][
+        "dependencies"
+    ]
+    assert direct["renderer"]["version"] == "1.3.0"
+    assert direct["@scope/unaffected"] == {
+        "specifier": "^1.0.0",
+        "version": "1.1.0",
+    }
+    assert "Retried with only verified security targets" in report
 
 
 @pytest.mark.parametrize("package_manager", ["pnpm", "npm"])
@@ -1135,7 +1210,7 @@ def test_security_only_rejects_an_affected_direct_without_a_confirmed_fix(
             )
         if (
             package_manager == "pnpm"
-            and args[0] == "update"
+            and args[0] == "install"
             and "--lockfile-only" in args
         ):
             write_fixed_lock()
@@ -1361,7 +1436,7 @@ def test_security_only_retains_a_required_direct_parent_for_a_confirmed_fix(
             )
         if (
             package_manager == "pnpm"
-            and args[0] == "update"
+            and args[0] == "install"
             and "--lockfile-only" in args
         ):
             write_fixed_lock()
@@ -1707,8 +1782,9 @@ def test_security_only_refresh_keeps_fixes_without_disjoint_churn(
         commands.append(args)
         if args[:2] == ("audit", "--fix=update"):
             return subprocess.CompletedProcess(args, 1, "", "")
-        if args[:2] == ("update", "--no-save"):
-            assert "renderer" in args and "unrelated" not in args
+        if args[:2] == ("install", "--no-frozen-lockfile"):
+            locked = yaml.safe_load((site / "pnpm-lock.yaml").read_text())["packages"]
+            assert "renderer@1.2.3" not in locked and "unrelated@2.0.0" in locked
             write_lock(True, churn=unrelated_churn)
         if args[:2] == ("audit", "--json"):
             fixed = (
@@ -1839,7 +1915,7 @@ def test_security_only_rejects_disjoint_peer_context_transitive_regeneration(
         commands.append(args)
         if args[:2] == ("audit", "--fix=update"):
             return subprocess.CompletedProcess(args, 1, "", "")
-        if args[:2] == ("update", "--no-save"):
+        if args[:2] == ("install", "--no-frozen-lockfile"):
             assert (site / "pnpm-lock.yaml").exists()
             write_lock(True)
         if args[:2] == ("audit", "--json"):
@@ -1894,7 +1970,7 @@ def test_security_only_rejects_disjoint_peer_context_transitive_regeneration(
     assert "intermediate@2.0.0(peer@2.0.0)" in final["snapshots"]
     assert validation["passed"]
     assert "Discarded dependency changes" in report
-    assert any(args[:2] == ("update", "--no-save") for args in commands)
+    assert any(args[:2] == ("install", "--no-frozen-lockfile") for args in commands)
 
 
 @pytest.mark.parametrize("nested", [False, True])

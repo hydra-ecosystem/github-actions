@@ -219,6 +219,27 @@ def direct_pnpm_versions(
     return versions
 
 
+def package_files_unchanged(
+    directory: Path, snapshot: tuple[bytes, dict[str, bytes], dict, dict]
+) -> bool:
+    """Compare a valid snapshot with the files without parsing them again."""
+    manifest_path = directory / "package.json"
+    locks = {"package-lock.json", "pnpm-lock.yaml"} - snapshot[1].keys()
+    try:
+        return (
+            unsupported_npm_shrinkwrap(directory) is None
+            and not manifest_path.is_symlink()
+            and not any((directory / name).exists() for name in locks)
+            and manifest_path.read_bytes() == snapshot[0]
+            and all(
+                (directory / name).read_bytes() == content
+                for name, content in snapshot[1].items()
+            )
+        )
+    except OSError:
+        return False
+
+
 def direct_dependency_regressed(
     snapshot: tuple[bytes, dict[str, bytes], dict, dict],
     current: tuple[bytes, dict[str, bytes], dict, dict],
@@ -760,17 +781,27 @@ def fix_security(
     *,
     before: dict | str | None = None,
     release_before: str | None = None,
+    verified_only: bool = False,
 ) -> subprocess.CompletedProcess[str]:
+    """Apply compatible fixes.
+
+    With `verified_only`, pnpm updates only the verified vulnerable packages and
+    skips `audit --fix=update`, which can also change unrelated packages.
+    """
     if manager(directory) == "pnpm":
         snapshot = valid_snapshot(directory)
-        result = run(
-            directory,
-            "audit",
-            "--fix=update",
-            "--audit-level",
-            "info",
-            "--ignore-scripts",
-            deadline=deadline,
+        result = (
+            subprocess.CompletedProcess([], 1, "", "")
+            if verified_only
+            else run(
+                directory,
+                "audit",
+                "--fix=update",
+                "--audit-level",
+                "info",
+                "--ignore-scripts",
+                deadline=deadline,
+            )
         )
         current = valid_snapshot(directory)
         diagnostics = notes if notes is not None else []
@@ -859,8 +890,8 @@ def fix_security(
         current = valid_snapshot(directory)
         assert current is not None
         # Refresh verified security targets without deleting the lockfile:
-        # a full regeneration also moves unrelated dependencies. A name selector
-        # updates every installed version, so retain mixed safe/vulnerable names.
+        # a full regeneration also moves unrelated dependencies. Leave a name
+        # unchanged when any of its locked versions is not proven vulnerable.
         targets = {}
         verified_names = {item.rpartition("@")[0] for item in verified}
         for name, vulnerability in original["vulnerabilities"].items():
@@ -880,7 +911,7 @@ def fix_security(
             if locked and locked <= vulnerable:
                 targets[name] = vulnerable
         if not targets:
-            if not verified:
+            if verified_only or not verified:
                 restore_snapshot(directory, snapshot)
             diagnostics.append(
                 "Skipped pnpm security refresh: no verified wholly vulnerable package targets."
@@ -899,9 +930,10 @@ def fix_security(
         with TemporaryDirectory(prefix="dependency-audit-resolution-") as modules:
             resolved = run(
                 directory,
-                "update",
-                "--no-save",
-                *sorted(targets),
+                # `pnpm update` also moves unrelated packages within their ranges.
+                "install",
+                "--no-frozen-lockfile",
+                "--config.prefer-frozen-lockfile=false",
                 "--lockfile-only",
                 "--ignore-scripts",
                 "--config.optimistic-repeat-install=false",
@@ -911,11 +943,12 @@ def fix_security(
             )
         failed = bool(resolved.returncode) or valid_snapshot(directory) is None
         if failed:
-            restore_snapshot(directory, current)
+            restore_snapshot(directory, snapshot if verified_only else current)
         if notes is not None:
             notes.append(
                 "Refreshed verified pnpm security targets within existing constraints "
-                "using isolated module metadata after audit --fix=update left findings."
+                "using isolated module metadata"
+                + ("." if verified_only else " after audit --fix=update left findings.")
                 if not failed
                 else f"Targeted security refresh failed (exit {resolved.returncode}); "
                 "restored the preceding security-fix proposal."
@@ -1193,15 +1226,23 @@ def describe_pnpm_fixes(
 
     # Repair lookups must leave time for the audits that share this deadline.
     repair_seconds = float(REPAIR_LOOKUP_SECONDS)
+    # Parsing a large lockfile takes seconds, so parse it again only if it changed.
+    checked = None
 
     def query(package: str, *fields: str, limit: float = deadline) -> object:
+        nonlocal checked
         key = (package, fields)
         if key not in cache:
-            snapshot = valid_snapshot(directory)
-            if snapshot is None or bypassed_pnpm_pin(snapshot):
-                return None
+            snapshot = checked
+            if snapshot is None or not package_files_unchanged(directory, snapshot):
+                snapshot = valid_snapshot(directory)
+                if snapshot is None or bypassed_pnpm_pin(snapshot):
+                    return None
+                checked = snapshot
             result = run(directory, "view", package, *fields, "--json", deadline=limit)
-            if snapshot is None or restore_invalid_state(
+            if not package_files_unchanged(
+                directory, snapshot
+            ) and restore_invalid_state(
                 directory,
                 snapshot,
                 notes,
@@ -3465,26 +3506,48 @@ def prepare(
     # Preserve those fixes if the wider stable-version upgrade cannot resolve.
     security_snapshot = valid_snapshot(directory) or last_valid_snapshot
     if maintenance_mode == "security-only" and security_snapshot != initial_snapshot:
-        evidence = audit(directory, deadline=deadline)
-        if restore_invalid_state(
-            directory,
-            security_snapshot,
-            notes,
-            "Security fix confirmation",
-            frozen=True,
-        ):
-            evidence = "Audit unavailable: confirmation changed package files."
-        confirmation = confirmed_fixes(
-            before, evidence, package_manager, initial_snapshot, security_snapshot
-        )
-        direct_violation = security_only_direct_violation(
-            initial_snapshot,
-            security_snapshot,
-            affected,
-            confirmed_ids=confirmation,
-            audit_before=before,
-            source=package_manager,
-        )
+
+        def confirm_security(snapshot):
+            evidence = audit(directory, deadline=deadline)
+            if restore_invalid_state(
+                directory, snapshot, notes, "Security fix confirmation", frozen=True
+            ):
+                evidence = "Audit unavailable: confirmation changed package files."
+            confirmation = confirmed_fixes(
+                before, evidence, package_manager, initial_snapshot, snapshot
+            )
+            return confirmation, security_only_direct_violation(
+                initial_snapshot,
+                snapshot,
+                affected,
+                confirmed_ids=confirmation,
+                audit_before=before,
+                source=package_manager,
+            )
+
+        confirmation, direct_violation = confirm_security(security_snapshot)
+        if confirmation and direct_violation and package_manager == "pnpm":
+            # One unrelated change must not discard every confirmed fix.
+            restore_snapshot(directory, initial_snapshot)
+            notes.append(
+                f"Retried with only verified security targets: {direct_violation}."
+            )
+            fix_security(
+                directory, deadline, notes, cache, before=before, verified_only=True
+            )
+            restore_invalid_state(
+                directory,
+                initial_snapshot,
+                notes,
+                "Verified security fix",
+                security_fix=True,
+            )
+            security_snapshot = valid_snapshot(directory) or initial_snapshot
+            confirmation, direct_violation = (
+                confirm_security(security_snapshot)
+                if security_snapshot != initial_snapshot
+                else (set(), direct_violation)
+            )
         if not confirmation or direct_violation:
             proposal_complete = False
             restore_snapshot(directory, initial_snapshot)
