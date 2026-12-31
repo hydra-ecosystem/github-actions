@@ -127,6 +127,25 @@ The full dependency version list is expandable. Existing blocked findings with u
 audit evidence appear as neutral background, with severity and constraints in
 expandable details during routine-only upgrades. New findings and evidence that
 needs review remain visible.
+The original findings are repeated only where they differ from the remaining
+findings.
+
+GitHub limits a PR description to 65,536 characters. If the report is longer, the
+publisher shortens only the PR copy and says so at the top:
+
+1. The full audit becomes one line per affected package, with every direct
+   advisory link and its severity. Remaining advisories and advisories that are no
+   longer reported have separate lists.
+2. If that is still too long, the audit is left out, then the dependency version
+   list, then the run details. The package table stays complete.
+3. If the table itself is too long, it keeps new findings first, then proposed
+   fixes, then the most severe packages. The report states how many packages of
+   each severity are not shown.
+
+The run summary and report artifact keep the complete report. Selected-repair
+controls are never removed. If the remaining text still does not fit, publication
+stops before pushing.
+
 Security-fix rows link to one primary reported advisory, and count additional
 advisories with a pointer to the full audit details. The full audit details
 retain every advisory link, including the underlying advisory for an indirectly
