@@ -576,12 +576,18 @@ def valid_npm_vulnerability(vulnerability: object) -> bool:
         not isinstance(vulnerability.get("severity"), str)
         or vulnerability["severity"] not in SEVERITY_ORDER
         or not isinstance(vulnerability.get("range"), str)
-        or not vulnerability["range"]
         or not isinstance(vulnerability.get("nodes"), list)
         or any(not isinstance(node, str) or not node for node in vulnerability["nodes"])
         or not isinstance(vulnerability.get("via"), list)
         or "fixAvailable" not in vulnerability
         or not valid_npm_fix(vulnerability["fixAvailable"])
+    ):
+        return False
+    # npm reports an empty range for a package that is affected only through its
+    # dependencies when none of its published versions matches the computed range.
+    if not vulnerability["range"] and (
+        not vulnerability["via"]
+        or any(not isinstance(via, str) for via in vulnerability["via"])
     ):
         return False
     for via in vulnerability["via"]:
@@ -1588,8 +1594,13 @@ def audit_findings(data: dict, lock: dict) -> dict[str, str]:
                 fix += "; requires breaking changes; manual review"
         findings = [
             f"- **{name}**: {vulnerability['severity']}; locked versions "
-            f"`{versions(lock, vulnerability)}`; affected range "
-            f"`{vulnerability['range']}`; {source} fix candidate {fix}."
+            f"`{versions(lock, vulnerability)}`; "
+            + (
+                f"affected range `{vulnerability['range']}`"
+                if vulnerability["range"]
+                else "affected only through its dependencies"
+            )
+            + f"; {source} fix candidate {fix}."
         ]
         for via in vulnerability.get("via", []):
             if isinstance(via, dict):
