@@ -58,7 +58,7 @@ In the [setup guide's caller](node-maintenance.md#3-add-the-caller-workflow), us
         - upgrades
 ```
 
-Keep the remaining caller jobs, permissions, workflow references (`@v1` or matching
+Keep the remaining caller jobs, permissions, workflow references (`@v2` or matching
 full commit SHAs), and audit input forwarding:
 
 ```yaml

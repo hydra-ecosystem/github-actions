@@ -127,7 +127,7 @@ def project(manager):
     manifest = {
         "name": "plain-project",
         "version": "1.0.0",
-        "packageManager": "pnpm@11.21.0" if manager == "pnpm" else "npm@11.9.0",
+        "packageManager": f"{manager}@{DEFAULTS['toolchain'][manager]}",
         "engines": {"node": ">=24"},
         "scripts": {"check": "this command must never execute"},
     }
@@ -855,7 +855,7 @@ def test_workflow_splits_read_access_and_host_issue_write_access():
         if "jobs:" in block
     )
     job = caller["jobs"]["setup"]
-    assert job["uses"].endswith("/node-fleet-check.yml@v1")
+    assert job["uses"].endswith("/node-fleet-check.yml@v2")
     assert set(job["with"]) <= set(workflow["on"]["workflow_call"]["inputs"])
     assert job["permissions"] == {
         "contents": "read",
