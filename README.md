@@ -1,7 +1,7 @@
 # Shared GitHub Actions
 
 Reusable workflows for organization-owned and personal repositories. Each
-installation keeps its configuration and uses `@v1` for automatic compatible
+installation keeps its configuration and uses `@v2` for automatic compatible
 workflow updates. Full commit SHA pinning remains available. Supports GitHub.com.
 
 ## Available workflows
@@ -46,7 +46,7 @@ require separate authorization.
 
 Both examples use a ten-day release cooldown. The basic setup follows your
 supported project toolchain. The [shared defaults](defaults/node-maintenance.json)
-select Node 24 and pnpm 11.21.0 or npm 11.9.0. Configured newer supported npm/pnpm
+select Node 24 and pnpm 11.28.5 or npm 11.21.0. Configured newer supported npm/pnpm
 targets produce same-manager update proposals. Local overrides remain valid;
 unsupported or conflicting declarations fail preflight and update the repository's reusable
 configuration issue. See the [setup guide](docs/node-maintenance.md) and

@@ -1,8 +1,8 @@
 {
   "toolchain": {
     "node": "24",
-    "pnpm": "11.21.0",
-    "npm": "11.9.0"
+    "pnpm": "11.28.5",
+    "npm": "11.21.0"
   },
   "minimumReleaseAgeDays": 10,
   "maintenance": {

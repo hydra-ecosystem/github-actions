@@ -14,7 +14,7 @@ Keep the project configuration and prerequisites from the
 [setup guide](node-maintenance.md). This is an opt-in caller change; existing
 two-job callers retain their combined-PR behavior.
 
-The coordinated caller is available in `@v1`. Use that tag to receive
+The coordinated caller is available in `@v2`. Use that tag to receive
 compatible updates, or select a reviewed full commit SHA containing
 `.github/workflows/node-maintenance.yml` for an immutable installation.
 Do not point this caller at an older revision that lacks the workflow.

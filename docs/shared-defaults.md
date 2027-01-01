@@ -24,8 +24,8 @@ or publish an equivalent file in your own public configuration repository:
 {
   "toolchain": {
     "node": "24",
-    "npm": "11.9.0",
-    "pnpm": "11.21.0"
+    "npm": "11.21.0",
+    "pnpm": "11.28.5"
   },
   "minimumReleaseAgeDays": 10,
   "maintenance": {
@@ -104,7 +104,7 @@ schedule:
 - cron: '0 2 1 */3 *'
 ```
 
-Place this under `on` in the caller. Keep both reusable workflow calls at `@v1`, or use the same reviewed full
+Place this under `on` in the caller. Keep both reusable workflow calls at `@v2`, or use the same reviewed full
 version-6 SHA for immutable pinning. Enable repository issues and publication as
 shown in [step 4](node-maintenance.md#4-enable-publication-and-run-the-first-audit),
 then run a manual security audit. Preflight checks the resolved tools, cooldown,
