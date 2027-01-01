@@ -93,14 +93,14 @@ required for other projects.
 Keep or add this exact supported pin in `app/package.json`:
 
 ```json
-{"packageManager": "npm@11.9.0"}
+{"packageManager": "npm@11.21.0"}
 ```
 
 From the project directory, verify the pinned tools and validation script:
 
 ```sh
 cd app
-npm install --global npm@11.9.0
+npm install --global npm@11.21.0
 node --version
 npm --version
 npm ci
@@ -201,11 +201,11 @@ so its caller needs both cron entries in step 3.
 ### 3. Add the caller workflow
 
 Create `.github/workflows/dependency-audit.yml` using the following caller.
-Both workflow calls use `@v1`, a moving release tag. Compatible fixes reach your
+Both workflow calls use `@v2`, a moving release tag. Compatible fixes reach your
 installation without a local workflow edit. Breaking changes use a new major
 release and require an explicit update.
 
-To review every workflow update yourself, replace **both** `v1` references with
+To review every workflow update yourself, replace **both** `v2` references with
 the same reviewed full 40-character commit SHA. That revision must declare Node
 integration version **6** in `node/contract.json`; use its caller template.
 See [workflow releases and immutable pins](workflow-releases.md) for the release
@@ -239,7 +239,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-    uses: hydra-ecosystem/github-actions/.github/workflows/node-audit.yml@v1
+    uses: hydra-ecosystem/github-actions/.github/workflows/node-audit.yml@v2
     with:
       audit-kind: ${{ inputs.audit-kind || 'auto' }}
 
@@ -250,7 +250,7 @@ jobs:
       pull-requests: write
       actions: read
       checks: read
-    uses: hydra-ecosystem/github-actions/.github/workflows/node-publish.yml@v1
+    uses: hydra-ecosystem/github-actions/.github/workflows/node-publish.yml@v2
     with:
       validation-passed: ${{ needs.audit.outputs.validation_passed }}
       app-client-id: ${{ vars.NODE_AUDIT_APP_CLIENT_ID }}
@@ -447,9 +447,9 @@ package-manager cooldown behavior, proposal rollback, and permissions.
 ## Optional: publish with a GitHub App
 
 An App can publish without enabling the repository-wide built-in-token PR setting.
-Create an App with repository **Contents: read/write** and **Pull requests:
-read/write**, then install it on each repository you maintain. Set these in each
-repository's Actions configuration:
+Create an App with repository **Contents: read/write**, **Pull requests:
+read/write**, **Actions: read**, and **Checks: read**, then install it on each
+repository you maintain. Set these in each repository's Actions configuration:
 
 - Variable `NODE_AUDIT_APP_CLIENT_ID`: the App's Client ID.
 - Secret `NODE_AUDIT_APP_PRIVATE_KEY`: the App's PEM private key.
@@ -501,7 +501,7 @@ evidence does not close it. The reporter uses the existing `issues: write`
 permission without checking out or executing project code.
 
 Use a workflow revision whose `node/contract.json` includes `local_patches`
-support. Use `@v1` or update both immutable pins together; older version-6 revisions do not
+support. Use `@v2` or update both immutable pins together; older version-6 revisions do not
 accept `localPatches`.
 
 ## Advisory notes
@@ -540,7 +540,7 @@ version-6 revisions reject this field. Adoption needs no new permissions.
 For an earlier Docusaurus installation, use the [migration checklist](node-migration.md).
 There are no aliases for its old configuration, script option, or workflow paths.
 
-With `@v1`, compatible workflow updates need no installation PR. When adopting a
+With `@v2`, compatible workflow updates need no installation PR. When adopting a
 new major release, compare its contract and caller template, update both workflow
 references together, and run a manual security audit from the default branch.
 For immutable pins, follow those steps for each chosen commit. Shared-defaults

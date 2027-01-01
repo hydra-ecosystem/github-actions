@@ -78,14 +78,14 @@ jobs:
       contents: read
       actions: read
       issues: write
-    uses: hydra-ecosystem/github-actions/.github/workflows/node-fleet-check.yml@v1
+    uses: hydra-ecosystem/github-actions/.github/workflows/node-fleet-check.yml@v2
     with:
       inventory-repository: owner/settings
       inventory-path: defaults/node-repositories.json
       inventory-ref: main
 ```
 
-Use `@v1` for automatic compatible checker updates, or replace it with a reviewed
+Use `@v2` for automatic compatible checker updates, or replace it with a reviewed
 full commit SHA containing `node-fleet-check.yml` for immutable pinning. See
 [workflow releases](workflow-releases.md). Use your inventory location. Enable issues in the host
 repository. Only the host needs issue-write permission; listed repositories do
@@ -177,7 +177,7 @@ workflow without opening an issue.
 - Lockfile format, mixed-lockfile restrictions, and pnpm release cooldown satisfy
   the resolved configuration.
 - The maintenance caller uses audit and publisher workflows from one repository
-  at the same major release tag (such as `v1`) or full commit SHA. That revision declares Node integration version 6 and
+  at the same major release tag (such as `v2`) or full commit SHA. That revision declares Node integration version 6 and
   contains both reusable workflows and supports the resolved toolchain. It does
   not have to be the latest revision.
 - Caller schedules match resolved policy, including bounds for the supported
