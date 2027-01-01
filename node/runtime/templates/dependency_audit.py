@@ -576,13 +576,16 @@ def valid_npm_vulnerability(vulnerability: object) -> bool:
         not isinstance(vulnerability.get("severity"), str)
         or vulnerability["severity"] not in SEVERITY_ORDER
         or not isinstance(vulnerability.get("range"), str)
-        or not vulnerability["range"]
         or not isinstance(vulnerability.get("nodes"), list)
         or any(not isinstance(node, str) or not node for node in vulnerability["nodes"])
         or not isinstance(vulnerability.get("via"), list)
         or "fixAvailable" not in vulnerability
         or not valid_npm_fix(vulnerability["fixAvailable"])
     ):
+        return False
+    # npm simplifies the range against the published versions, so it is empty when
+    # none of them matches. The sources in `via` still identify the finding.
+    if not vulnerability["range"] and not vulnerability["via"]:
         return False
     for via in vulnerability["via"]:
         if isinstance(via, str):
@@ -1588,8 +1591,13 @@ def audit_findings(data: dict, lock: dict) -> dict[str, str]:
                 fix += "; requires breaking changes; manual review"
         findings = [
             f"- **{name}**: {vulnerability['severity']}; locked versions "
-            f"`{versions(lock, vulnerability)}`; affected range "
-            f"`{vulnerability['range']}`; {source} fix candidate {fix}."
+            f"`{versions(lock, vulnerability)}`; "
+            + (
+                f"affected range `{vulnerability['range']}`"
+                if vulnerability["range"]
+                else "npm reports no affected published version"
+            )
+            + f"; {source} fix candidate {fix}."
         ]
         for via in vulnerability.get("via", []):
             if isinstance(via, dict):
