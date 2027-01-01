@@ -480,7 +480,7 @@ def check_caller(root, config, selected, github, default_branch="main"):
             != f"{match[1]}/.github/workflows/node-publish.yml@{match[2]}"
         ):
             raise ValueError(
-                "Audit and publisher must use matching Node workflows at the same major release tag (such as v1) or full commit SHA"
+                "Audit and publisher must use matching Node workflows at the same major release tag (such as v2) or full commit SHA"
             )
         needs = publisher.get("needs", [])
         if "needs" in audit or needs not in ("audit", ["audit"]):

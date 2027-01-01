@@ -283,6 +283,7 @@ def test_patched_pnpm_requires_matching_local_override_of_shared_pin(site, monke
     defaults = json.loads(
         (RUNTIME.parents[1] / "defaults/node-maintenance.json").read_text()
     )
+    defaults["toolchain"]["pnpm"] = "11.21.0"
     public_sources(monkeypatch, {("owner/settings", "defaults.json"): defaults})
     manifest_path = website / "package.json"
     manifest = json.loads(manifest_path.read_text())
@@ -905,7 +906,7 @@ def test_documented_examples_resolve_against_the_actual_recommended_defaults(
     defaults = json.loads(
         (RUNTIME.parents[1] / "defaults/node-maintenance.json").read_text()
     )
-    assert defaults["toolchain"] == {"node": "24", "npm": "11.9.0", "pnpm": "11.21.0"}
+    assert defaults["toolchain"] == {"node": "24", "npm": "11.21.0", "pnpm": "11.28.5"}
     assert defaults["minimumReleaseAgeDays"] == 10
     document = (RUNTIME.parents[1] / "docs/shared-defaults.md").read_text()
     examples = [
@@ -923,6 +924,7 @@ def test_documented_examples_resolve_against_the_actual_recommended_defaults(
         },
     )
     manifest = json.loads((website / "package.json").read_text())
+    manifest["packageManager"] = f"pnpm@{defaults['toolchain']['pnpm']}"
     manifest["scripts"]["build"] = "site-owned build"
     manifest["engines"]["node"] = ">=22.13.0"
     (website / "package.json").write_text(json.dumps(manifest))
@@ -936,12 +938,12 @@ def test_documented_examples_resolve_against_the_actual_recommended_defaults(
         directory, selected = module["project"](root)
         module["verify_release_age"](directory, selected)
         assert selected["node"] == example.get("toolchain", {}).get("node", "24")
-        assert selected["pnpm"] == "11.21.0"
+        assert selected["pnpm"] == defaults["toolchain"]["pnpm"]
         assert selected["minimumReleaseAge"] == days * 1440
 
 
 def test_scheduling_guide_examples_match_effective_shared_schedule(site, monkeypatch):
-    root, _ = site
+    root, website = site
     public_root = RUNTIME.parents[1]
     defaults = json.loads((public_root / "defaults/node-maintenance.json").read_text())
     examples = [
@@ -963,6 +965,9 @@ def test_scheduling_guide_examples_match_effective_shared_schedule(site, monkeyp
         == "security-and-maintenance"
     )
     public_sources(monkeypatch, {("owner/settings", "defaults.json"): defaults})
+    manifest = json.loads((website / "package.json").read_text())
+    manifest["packageManager"] = f"pnpm@{defaults['toolchain']['pnpm']}"
+    (website / "package.json").write_text(json.dumps(manifest))
     configure(root, **examples[1])
     resolved = configuration["load_configuration"](root)
     assert resolved["schedule"] == {"security": ["0 2 * * 1"], "upgrades": []}
