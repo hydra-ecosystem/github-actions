@@ -42,9 +42,9 @@ def test_verified_target_refresh_preserves_lock_and_rolls_back_failures(
         if args[0] == "audit":
             lockfile.write_bytes(preceding_bytes)
             return subprocess.CompletedProcess(args, 1, "remaining findings", "")
-        assert args[:2] == ("update", "--no-save")
+        assert args[:2] == ("install", "--no-frozen-lockfile")
         checkpoints.append((project / "pnpm-workspace.yaml").read_bytes())
-        assert args[2] == name and "--ignore-scripts" in args
+        assert "--ignore-scripts" in args
         retained = yaml.safe_load(lockfile.read_bytes())
         expected = copy.deepcopy(preceding)
         for section in ("packages", "snapshots"):

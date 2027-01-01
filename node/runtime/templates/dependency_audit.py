@@ -219,6 +219,27 @@ def direct_pnpm_versions(
     return versions
 
 
+def package_files_unchanged(
+    directory: Path, snapshot: tuple[bytes, dict[str, bytes], dict, dict]
+) -> bool:
+    """Compare a valid snapshot with the files without parsing them again."""
+    manifest_path = directory / "package.json"
+    locks = {"package-lock.json", "pnpm-lock.yaml"} - snapshot[1].keys()
+    try:
+        return (
+            unsupported_npm_shrinkwrap(directory) is None
+            and not manifest_path.is_symlink()
+            and not any((directory / name).exists() for name in locks)
+            and manifest_path.read_bytes() == snapshot[0]
+            and all(
+                (directory / name).read_bytes() == content
+                for name, content in snapshot[1].items()
+            )
+        )
+    except OSError:
+        return False
+
+
 def direct_dependency_regressed(
     snapshot: tuple[bytes, dict[str, bytes], dict, dict],
     current: tuple[bytes, dict[str, bytes], dict, dict],
@@ -752,6 +773,81 @@ def audit(directory: Path, *, deadline: float | None = None) -> dict | str:
     return data
 
 
+def resolve_pnpm_targets(
+    directory: Path, lockfile: bytes, targets: dict[str, set[str]], deadline: float
+) -> subprocess.CompletedProcess[str]:
+    """Resolve the given locked versions again and keep all other locked records."""
+    # A shared parent can reuse a vulnerable snapshot after another path
+    # resolves its patch. Rebuild only proven vulnerable target records;
+    # retain parent references so pnpm still applies their constraints.
+    lock = yaml.safe_load(lockfile)
+    for section in ("packages", "snapshots"):
+        for key in list(lock.get(section, {})):
+            name, _, version = key.split("(", 1)[0].rpartition("@")
+            if version in targets.get(name, set()):
+                del lock[section][key]
+    (directory / "pnpm-lock.yaml").write_text(yaml.safe_dump(lock, sort_keys=False))
+    with TemporaryDirectory(prefix="dependency-audit-resolution-") as modules:
+        return run(
+            directory,
+            # `pnpm update` also moves unrelated packages within their ranges.
+            "install",
+            "--no-frozen-lockfile",
+            "--config.prefer-frozen-lockfile=false",
+            "--lockfile-only",
+            "--ignore-scripts",
+            "--config.optimistic-repeat-install=false",
+            f"--config.modules-dir={modules}",
+            f"--config.virtual-store-dir={Path(modules) / '.pnpm'}",
+            deadline=deadline,
+        )
+
+
+def reapply_confirmed_pnpm_fixes(
+    directory: Path,
+    initial: tuple[bytes, dict[str, bytes], dict, dict],
+    rejected: tuple[bytes, dict[str, bytes], dict, dict],
+    before: dict,
+    confirmed: set[str],
+    deadline: float,
+) -> subprocess.CompletedProcess[str]:
+    """Apply only the confirmed fixes of a rejected proposal to the original files."""
+    restore_snapshot(directory, initial)
+    entries = [
+        (name, detail["url"], set(detail.get("_verifiedVulnerableVersions", [])))
+        for name, vulnerability in before["vulnerabilities"].items()
+        for detail in vulnerability["via"]
+        if detail.get("url") in confirmed
+    ]
+    # One advisory can name several packages. Updating the named packages repeats
+    # its fix only if each has proven versions and was updated, not removed.
+    remaining = {package["name"] for package in rejected[3]["packages"].values()}
+    unrepeatable = {
+        url for name, url, versions in entries if not versions or name not in remaining
+    }
+    targets: dict[str, set[str]] = {}
+    for name, url, versions in entries:
+        if url not in unrepeatable:
+            targets.setdefault(name, set()).update(versions)
+    policy = yaml.safe_load(initial[1]["pnpm-workspace.yaml"])
+    exclusions = policy.get("minimumReleaseAgeExclude", [])
+    proposed = yaml.safe_load(rejected[1]["pnpm-workspace.yaml"])
+    additions = {
+        item
+        for item in exclusion_versions(proposed.get("minimumReleaseAgeExclude", []))
+        - exclusion_versions(exclusions)
+        if item.rpartition("@")[0] in targets
+    }
+    if additions:
+        policy["minimumReleaseAgeExclude"] = exclusions + sorted(additions)
+        (directory / "pnpm-workspace.yaml").write_text(
+            yaml.safe_dump(policy, sort_keys=False)
+        )
+    return resolve_pnpm_targets(
+        directory, initial[1]["pnpm-lock.yaml"], targets, deadline
+    )
+
+
 def fix_security(
     directory: Path,
     deadline: float,
@@ -859,8 +955,8 @@ def fix_security(
         current = valid_snapshot(directory)
         assert current is not None
         # Refresh verified security targets without deleting the lockfile:
-        # a full regeneration also moves unrelated dependencies. A name selector
-        # updates every installed version, so retain mixed safe/vulnerable names.
+        # a full regeneration also moves unrelated dependencies. Leave a name
+        # unchanged when any of its locked versions is not proven vulnerable.
         targets = {}
         verified_names = {item.rpartition("@")[0] for item in verified}
         for name, vulnerability in original["vulnerabilities"].items():
@@ -886,29 +982,9 @@ def fix_security(
                 "Skipped pnpm security refresh: no verified wholly vulnerable package targets."
             )
             return result
-        # A shared parent can reuse a vulnerable snapshot after another path
-        # resolves its patch. Rebuild only proven vulnerable target records;
-        # retain parent references so pnpm still applies their constraints.
-        lock = yaml.safe_load(current[1]["pnpm-lock.yaml"])
-        for section in ("packages", "snapshots"):
-            for key in list(lock.get(section, {})):
-                name, _, version = key.split("(", 1)[0].rpartition("@")
-                if version in targets.get(name, set()):
-                    del lock[section][key]
-        (directory / "pnpm-lock.yaml").write_text(yaml.safe_dump(lock, sort_keys=False))
-        with TemporaryDirectory(prefix="dependency-audit-resolution-") as modules:
-            resolved = run(
-                directory,
-                "update",
-                "--no-save",
-                *sorted(targets),
-                "--lockfile-only",
-                "--ignore-scripts",
-                "--config.optimistic-repeat-install=false",
-                f"--config.modules-dir={modules}",
-                f"--config.virtual-store-dir={Path(modules) / '.pnpm'}",
-                deadline=deadline,
-            )
+        resolved = resolve_pnpm_targets(
+            directory, current[1]["pnpm-lock.yaml"], targets, deadline
+        )
         failed = bool(resolved.returncode) or valid_snapshot(directory) is None
         if failed:
             restore_snapshot(directory, current)
@@ -1193,15 +1269,23 @@ def describe_pnpm_fixes(
 
     # Repair lookups must leave time for the audits that share this deadline.
     repair_seconds = float(REPAIR_LOOKUP_SECONDS)
+    # Parsing a large lockfile takes seconds, so parse it again only if it changed.
+    checked = None
 
     def query(package: str, *fields: str, limit: float = deadline) -> object:
+        nonlocal checked
         key = (package, fields)
         if key not in cache:
-            snapshot = valid_snapshot(directory)
-            if snapshot is None or bypassed_pnpm_pin(snapshot):
-                return None
+            snapshot = checked
+            if snapshot is None or not package_files_unchanged(directory, snapshot):
+                snapshot = valid_snapshot(directory)
+                if snapshot is None or bypassed_pnpm_pin(snapshot):
+                    return None
+                checked = snapshot
             result = run(directory, "view", package, *fields, "--json", deadline=limit)
-            if snapshot is None or restore_invalid_state(
+            if not package_files_unchanged(
+                directory, snapshot
+            ) and restore_invalid_state(
                 directory,
                 snapshot,
                 notes,
@@ -3465,26 +3549,55 @@ def prepare(
     # Preserve those fixes if the wider stable-version upgrade cannot resolve.
     security_snapshot = valid_snapshot(directory) or last_valid_snapshot
     if maintenance_mode == "security-only" and security_snapshot != initial_snapshot:
-        evidence = audit(directory, deadline=deadline)
-        if restore_invalid_state(
-            directory,
-            security_snapshot,
-            notes,
-            "Security fix confirmation",
-            frozen=True,
-        ):
-            evidence = "Audit unavailable: confirmation changed package files."
-        confirmation = confirmed_fixes(
-            before, evidence, package_manager, initial_snapshot, security_snapshot
-        )
-        direct_violation = security_only_direct_violation(
-            initial_snapshot,
-            security_snapshot,
-            affected,
-            confirmed_ids=confirmation,
-            audit_before=before,
-            source=package_manager,
-        )
+
+        def confirm_security(snapshot):
+            evidence = audit(directory, deadline=deadline)
+            if restore_invalid_state(
+                directory, snapshot, notes, "Security fix confirmation", frozen=True
+            ):
+                evidence = "Audit unavailable: confirmation changed package files."
+            confirmation = confirmed_fixes(
+                before, evidence, package_manager, initial_snapshot, snapshot
+            )
+            return confirmation, security_only_direct_violation(
+                initial_snapshot,
+                snapshot,
+                affected,
+                confirmed_ids=confirmation,
+                audit_before=before,
+                source=package_manager,
+            )
+
+        confirmation, direct_violation = confirm_security(security_snapshot)
+        if confirmation and direct_violation and package_manager == "pnpm":
+            # One unrelated change must not discard every confirmed fix.
+            notes.append(
+                f"Tried again with only the confirmed security fixes: {direct_violation}."
+            )
+            first = confirmation
+            retried = reapply_confirmed_pnpm_fixes(
+                directory, initial_snapshot, security_snapshot, before, first, deadline
+            )
+            if retried.returncode:
+                restore_snapshot(directory, initial_snapshot)
+            restore_invalid_state(
+                directory,
+                initial_snapshot,
+                notes,
+                "Confirmed security fix",
+                security_fix=True,
+            )
+            security_snapshot = valid_snapshot(directory) or initial_snapshot
+            if security_snapshot == initial_snapshot:
+                confirmation = set()
+            else:
+                confirmation, direct_violation = confirm_security(security_snapshot)
+            if confirmation and not direct_violation and first - confirmation:
+                notes.append(
+                    "The second attempt did not keep these confirmed fixes: "
+                    + ", ".join(sorted(first - confirmation))
+                    + "."
+                )
         if not confirmation or direct_violation:
             proposal_complete = False
             restore_snapshot(directory, initial_snapshot)
