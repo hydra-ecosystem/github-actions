@@ -13,6 +13,7 @@ from workflow_source import load_workflow
 audit_module = runpy.run_path(
     str(Path(__file__).parents[1] / "runtime/templates/dependency_audit.py")
 )
+audit_findings = audit_module["audit_findings"]
 format_remaining_audit = audit_module["format_remaining_audit"]
 format_audit = audit_module["format_audit"]
 audit = audit_module["audit"]
@@ -1613,6 +1614,72 @@ def test_audit_preserves_valid_npm_propagated_findings(npm_project, monkeypatch)
     assert isinstance(result, dict)
     assert result["vulnerabilities"]["application"]["via"] == ["renderer"]
     assert "GHSA-render" in format_remaining_audit(result, {})
+
+
+@pytest.mark.parametrize(
+    "via,accepted",
+    [
+        (["renderer"], True),
+        ([], False),
+        (
+            [
+                "renderer",
+                {
+                    "title": "Own bug",
+                    "url": "https://github.com/advisories/GHSA-own",
+                    "severity": "high",
+                    "range": "<1.0.1",
+                },
+            ],
+            False,
+        ),
+    ],
+)
+def test_audit_accepts_an_empty_npm_range_only_for_propagated_findings(
+    npm_project, monkeypatch, via, accepted
+):
+    response = {
+        "metadata": {"vulnerabilities": {"high": 2, "total": 2}},
+        "vulnerabilities": {
+            "renderer": {
+                "severity": "high",
+                "range": "<1.0.1",
+                "nodes": ["node_modules/renderer"],
+                "via": [
+                    {
+                        "title": "Render bug",
+                        "url": "https://github.com/advisories/GHSA-render",
+                        "severity": "high",
+                        "range": "<1.0.1",
+                    }
+                ],
+                "fixAvailable": True,
+            },
+            "application": {
+                "severity": "high",
+                "range": "",
+                "nodes": ["node_modules/application"],
+                "via": via,
+                "fixAvailable": True,
+            },
+        },
+    }
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(
+            command, 1, json.dumps(response), ""
+        ),
+    )
+
+    result = audit(npm_project)
+
+    if not accepted:
+        assert result == "Audit unavailable: malformed npm vulnerability response."
+        return
+    findings = audit_findings(result, {})
+    assert "affected only through its dependencies; npm fix" in findings["application"]
+    assert "affected range `<1.0.1`; npm fix" in findings["renderer"]
 
 
 @pytest.mark.parametrize("reverse", [False, True])
