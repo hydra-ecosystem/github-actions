@@ -994,12 +994,13 @@ def test_security_only_rejects_unseparable_independent_direct_upgrade(
         for detail in findings["vulnerabilities"].get("renderer", {}).get("via", []):
             detail["fixVersion"] = "1.3.0"
             detail["_verifiedVulnerableVersions"] = ["1.2.3"]
+            detail["_verifiedPatchedVersions"] = ["1.3.0"]
 
     monkeypatch.setitem(helper["prepare"].__globals__, "describe_pnpm_fixes", describe)
     report = helper["prepare"](site, maintenance_mode="security-only")
     final = helper["valid_snapshot"](site)
     assert helper["direct_versions"](final) == helper["direct_versions"](original)
-    assert "resolved version changed during security-only maintenance" in report
+    assert "unaffected@1.1.0 was added without a related security finding" in report
     assert any(args[:2] == ("audit", "--fix=update") for args in calls)
 
 
@@ -1148,7 +1149,7 @@ def test_reapplying_confirmed_fixes_skips_advisories_it_cannot_repeat(
 
 
 @pytest.mark.parametrize("package_manager", ["pnpm", "npm"])
-def test_security_only_rejects_an_affected_direct_without_a_confirmed_fix(
+def test_security_only_keeps_a_confirmed_fix_beside_a_partial_one(
     site, monkeypatch, package_manager
 ):
     manifest = json.loads((site / "package.json").read_text())
@@ -1240,7 +1241,6 @@ def test_security_only_rejects_an_affected_direct_without_a_confirmed_fix(
     }
     if package_manager == "pnpm":
         after["package_manager"] = "pnpm"
-    calls = []
 
     def write_fixed_lock():
         if package_manager == "pnpm":
@@ -1271,7 +1271,6 @@ def test_security_only_rejects_an_affected_direct_without_a_confirmed_fix(
         return before if audits == 1 else after
 
     def invoke(directory, *args, **kwargs):
-        calls.append(args)
         if args[:2] in (("audit", "--fix=update"), ("audit", "fix")):
             write_fixed_lock()
             return subprocess.CompletedProcess(
@@ -1296,12 +1295,15 @@ def test_security_only_rejects_an_affected_direct_without_a_confirmed_fix(
     monkeypatch.setitem(
         helper["prepare"].__globals__, "describe_npm_fixes", lambda *a, **k: None
     )
-    original = helper["valid_snapshot"](site)
     report = helper["prepare"](site, maintenance_mode="security-only")
     final = helper["valid_snapshot"](site)
-    assert helper["direct_versions"](final) == helper["direct_versions"](original)
-    assert "without a confirmed security fix" in report
-    assert any(args[0] in ("audit",) for args in calls)
+    versions = helper["direct_versions"](final)
+    assert {name: version for (_, name), version in versions.items()} == {
+        "fixed": (1, 1, 0),
+        "blocked": (1, 1, 0),
+    }
+    assert "1 package security fix" in report
+    assert "Discarded dependency changes" not in report
 
 
 @pytest.mark.parametrize(
@@ -1580,10 +1582,9 @@ def test_npm_parent_attribution_resolves_nested_child_before_hoisted_child(
         before, after, "npm", before_snapshot, after_snapshot
     ) == {"child"}
     assert (
-        helper["security_only_direct_violation"](
+        helper["security_only_violation"](
             before_snapshot,
             after_snapshot,
-            {"child"},
             confirmed_ids={"child"},
             audit_before=before,
             source="npm",
@@ -1592,11 +1593,251 @@ def test_npm_parent_attribution_resolves_nested_child_before_hoisted_child(
     )
 
 
-@pytest.mark.parametrize("direct_peer", ["1.0.0", "2.0.0"])
+@pytest.mark.parametrize("source", ["npm", "pnpm"])
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        # The fixed version needs another helper, and nothing else uses the old one.
+        ({"fixed": ("1.1.0", {"new-helper": "1.0.0"})}, None),
+        # A reported package can improve without a complete fix.
+        ({"partial": ("1.1.0", {})}, None),
+        (
+            {"partial": ("0.9.0", {})},
+            "partial was downgraded for consumer@1.0.0",
+        ),
+        (
+            {"routine": ("1.1.0", {})},
+            "routine@1.1.0 was added without a related security finding",
+        ),
+    ],
+    ids=["new-dependency", "partial-fix", "downgrade", "routine"],
+)
+def test_security_only_rule_follows_package_versions(source, change, expected):
+    def snapshot(packages):
+        edges = {name: children for name, (_, children) in packages.items()}
+        if source == "pnpm":
+            entries = {
+                f"{name}@{version}": {"dependencies": edges[name]}
+                for name, (version, _) in packages.items()
+            }
+            lock = yaml.safe_dump({"packages": {}, "snapshots": entries})
+            return b"", {"pnpm-lock.yaml": lock.encode()}, {}, {}
+        entries = {
+            f"node_modules/{name}": {"version": version, "dependencies": edges[name]}
+            for name, (version, _) in packages.items()
+        }
+        return b"", {}, {}, {"packages": entries}
+
+    def project(**changes):
+        packages = {
+            "fixed": ("1.0.0", {"old-helper": "1.0.0"}),
+            "old-helper": ("1.0.0", {}),
+            "new-helper": ("1.0.0", {}),
+            "partial": ("1.0.0", {}),
+            "routine": ("1.0.0", {}),
+            **changes,
+        }
+        packages["consumer"] = (
+            "1.0.0",
+            {name: packages[name][0] for name in ("fixed", "partial", "routine")},
+        )
+        used = {child for _, children in packages.values() for child in children}
+        return {
+            name: package
+            for name, package in packages.items()
+            if name == "consumer" or name in used
+        }
+
+    after = {"fixed": ("1.1.0", {"old-helper": "1.0.0"}), **change}
+    proof = {"_verifiedVulnerableVersions": ["1.0.0"]}
+    findings = {
+        name: {"via": [{"url": name, **proof}]} if source == "pnpm" else proof
+        for name in ("fixed", "partial")
+    }
+    assert (
+        helper["security_only_violation"](
+            snapshot(project()),
+            snapshot(project(**after)),
+            confirmed_ids={"fixed"},
+            audit_before={"vulnerabilities": findings},
+            source=source,
+        )
+        == expected
+    )
+
+
+def test_security_only_rule_allows_new_peer_links_but_not_new_integrity():
+    def snapshot(child, integrity="sha512-a"):
+        lock = {
+            "packages": {"plugin@1.0.0": {"resolution": {"integrity": integrity}}},
+            "snapshots": {
+                f"plugin@1.0.0(child@{child})": {"dependencies": {"child": child}},
+                f"child@{child}": {},
+            },
+        }
+        return b"", {"pnpm-lock.yaml": yaml.safe_dump(lock).encode()}, {}, {}
+
+    detail = {"url": "child", "_verifiedVulnerableVersions": ["1.0.0"]}
+    rule = {
+        "confirmed_ids": {"child"},
+        "audit_before": {"vulnerabilities": {"child": {"via": [detail]}}},
+        "source": "pnpm",
+    }
+    violation = helper["security_only_violation"]
+    before = snapshot("1.0.0")
+    assert violation(before, snapshot("1.1.0"), **rule) is None
+    assert violation(before, snapshot("1.1.0", "sha512-b"), **rule) == (
+        "plugin@1.0.0 changed its integrity"
+    )
+
+
+def test_security_only_rule_ignores_rewritten_pnpm_git_entries():
+    def snapshot(child, resolution):
+        lock = {
+            "packages": {
+                "tool@https://host/tool/tar.gz/abc": {"resolution": resolution}
+            },
+            "snapshots": {
+                "tool@https://host/tool/tar.gz/abc": {},
+                f"child@{child}": {},
+            },
+        }
+        return b"", {"pnpm-lock.yaml": yaml.safe_dump(lock).encode()}, {}, {}
+
+    old = {"tarball": "https://host/tool/tar.gz/abc"}
+    detail = {"url": "child", "_verifiedVulnerableVersions": ["1.0.0"]}
+    assert (
+        helper["security_only_violation"](
+            snapshot("1.0.0", old),
+            snapshot("1.1.0", {**old, "gitHosted": True, "integrity": "sha512-a"}),
+            confirmed_ids={"child"},
+            audit_before={"vulnerabilities": {"child": {"via": [detail]}}},
+            source="pnpm",
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("source", ["npm", "pnpm"])
+@pytest.mark.parametrize("section", ["dependencies", "devDependencies"])
+def test_security_only_rule_rejects_a_direct_downgrade(source, section):
+    def snapshot(fixed, partial):
+        versions = {"fixed": fixed, "partial": partial}
+        if source == "pnpm":
+            lock = {
+                "importers": {
+                    ".": {section: {n: {"version": v} for n, v in versions.items()}}
+                },
+                "snapshots": {f"{n}@{v}": {} for n, v in versions.items()},
+            }
+            return b"", {"pnpm-lock.yaml": yaml.safe_dump(lock).encode()}, {}, {}
+        packages = {f"node_modules/{n}": {"version": v} for n, v in versions.items()}
+        packages[""] = {section: dict.fromkeys(versions, "^1.0.0")}
+        return b"", {}, {}, {"packages": packages}
+
+    proof = {"_verifiedVulnerableVersions": ["1.0.0"]}
+    assert (
+        helper["security_only_violation"](
+            snapshot("1.0.0", "1.1.0"),
+            snapshot("1.1.0", "1.0.0"),
+            confirmed_ids={"fixed"},
+            audit_before={
+                "vulnerabilities": {
+                    name: {"via": [{"url": name, **proof}]}
+                    if source == "pnpm"
+                    else proof
+                    for name in ("fixed", "partial")
+                }
+            },
+            source=source,
+        )
+        == "partial was downgraded for package.json"
+    )
+
+
+def test_security_only_rule_ignores_parents_of_an_unconfirmed_advisory():
+    def snapshot(child, parent):
+        entries = {
+            f"child@{child}": {},
+            "child@2.0.0": {},
+            f"parent@{parent}": {"dependencies": {"child": "2.0.0"}},
+        }
+        lock = yaml.safe_dump({"snapshots": entries})
+        return b"", {"pnpm-lock.yaml": lock.encode()}, {}, {}
+
+    details = [
+        {"url": "fixed", "_verifiedVulnerableVersions": ["1.0.0"]},
+        {"url": "open", "_verifiedVulnerableVersions": ["2.0.0"]},
+    ]
+    assert (
+        helper["security_only_violation"](
+            snapshot("1.0.0", "1.0.0"),
+            snapshot("1.1.0", "1.1.0"),
+            confirmed_ids={"fixed"},
+            audit_before={"vulnerabilities": {"child": {"via": details}}},
+            source="pnpm",
+        )
+        == "parent@1.1.0 was added without a related security finding"
+    )
+
+
+def test_security_only_rule_follows_a_fix_to_an_installed_version():
+    def snapshot(version, helper_version):
+        nested = "node_modules/other/node_modules/fixed"
+        packages = {
+            "node_modules/fixed": {
+                "version": version,
+                "dependencies": {"helper": f"^{helper_version}"},
+            },
+            "node_modules/helper": {"version": helper_version},
+            "node_modules/other": {"version": "1.0.0", "dependencies": {"fixed": "*"}},
+            nested: {"version": "1.1.0", "dependencies": {"helper": "^1.0.0"}},
+        }
+        return b"", {}, {}, {"packages": packages}
+
+    assert (
+        helper["security_only_violation"](
+            snapshot("1.0.0", "1.0.0"),
+            snapshot("1.1.0", "1.1.0"),
+            confirmed_ids={"fixed"},
+            audit_before={
+                "vulnerabilities": {"fixed": {"_verifiedVulnerableVersions": ["1.0.0"]}}
+            },
+            source="npm",
+        )
+        is None
+    )
+
+
+def test_security_only_rule_accepts_npm_peers_and_pruned_packages():
+    def snapshot(version, **extra):
+        packages = {
+            "node_modules/fixed": {
+                "version": version,
+                "peerDependencies": {"host": f"^{version}"},
+            },
+            "node_modules/host": {"version": version},
+            **extra,
+        }
+        return b"", {}, {}, {"packages": packages}
+
+    unused = {"node_modules/unused": {"version": "1.0.0", "extraneous": True}}
+    assert (
+        helper["security_only_violation"](
+            snapshot("1.0.0", **unused),
+            snapshot("1.1.0"),
+            confirmed_ids={"fixed"},
+            audit_before={
+                "vulnerabilities": {"fixed": {"_verifiedVulnerableVersions": ["1.0.0"]}}
+            },
+            source="npm",
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize("reverse_snapshots", [False, True])
-def test_pnpm_parent_attribution_preserves_peer_context(
-    site, direct_peer, reverse_snapshots
-):
+def test_pnpm_parent_attribution_preserves_peer_context(site, reverse_snapshots):
     manifest = json.loads((site / "package.json").read_text())
     manifest["dependencies"] = {"parent": "^1.0.0", "carrier": "^1.0.0"}
     (site / "package.json").write_text(json.dumps(manifest))
@@ -1617,7 +1858,7 @@ def test_pnpm_parent_attribution_preserves_peer_context(
                 "dependencies": {
                     "parent": {
                         "specifier": "^1.0.0",
-                        "version": f"1.0.0(peer@{direct_peer})",
+                        "version": "1.0.0(peer@1.0.0)",
                     },
                     "carrier": {"specifier": "^1.0.0", "version": "1.0.0"},
                 }
@@ -1627,7 +1868,7 @@ def test_pnpm_parent_attribution_preserves_peer_context(
         "snapshots": old_snapshots,
     }
     new_snapshots = {
-        f"parent@1.1.0(peer@{direct_peer})": {"dependencies": {"child": "1.1.0"}},
+        "parent@1.1.0(peer@1.0.0)": {"dependencies": {"child": "1.1.0"}},
         "parent@1.0.0(peer@2.0.0)": {"dependencies": {"child": "1.1.0"}},
         "parent@1.0.0(peer@1.0.0)": {"dependencies": {"child": "1.1.0"}},
         "carrier@1.0.0": {"dependencies": {"parent": "1.0.0(peer@1.0.0)"}},
@@ -1642,7 +1883,7 @@ def test_pnpm_parent_attribution_preserves_peer_context(
                 "dependencies": {
                     "parent": {
                         "specifier": "^1.0.0",
-                        "version": f"1.1.0(peer@{direct_peer})",
+                        "version": "1.1.0(peer@1.0.0)",
                     },
                     "carrier": {"specifier": "^1.0.0", "version": "1.0.0"},
                 }
@@ -1674,18 +1915,14 @@ def test_pnpm_parent_attribution_preserves_peer_context(
     assert helper["confirmed_fixes"](
         before, after, "pnpm", before_snapshot, after_snapshot
     ) == {detail["url"]}
-    violation = helper["security_only_direct_violation"](
+    violation = helper["security_only_violation"](
         before_snapshot,
         after_snapshot,
-        {"child"},
         confirmed_ids={detail["url"]},
         audit_before=before,
         source="pnpm",
     )
-    if direct_peer == "1.0.0":
-        assert violation is None
-    else:
-        assert "dependencies.parent" in violation
+    assert violation is None
 
 
 @pytest.mark.parametrize("reverse_snapshots", [False, True])
@@ -1765,46 +2002,19 @@ def test_pnpm_parent_attribution_matches_plain_audit_to_reached_snapshot(
         "vulnerabilities": {},
         "metadata": {"vulnerabilities": {"total": 0}},
     }
-    assert helper["_pnpm_dependency_reaches"](
-        old_lock,
-        "parent",
-        "child",
-        {"child@1.0.0"},
-        {"1.0.0"},
-    )
     assert helper["confirmed_fixes"](
         before, after, "pnpm", before_snapshot, after_snapshot
     ) == {detail["url"]}
     assert (
-        helper["security_only_direct_violation"](
+        helper["security_only_violation"](
             before_snapshot,
             after_snapshot,
-            {"child"},
             confirmed_ids={detail["url"]},
             audit_before=before,
             source="pnpm",
         )
         is None
     )
-
-
-def test_security_only_allows_related_transitive_lockfile_changes(site):
-    manifest = json.loads((site / "package.json").read_text())
-    manifest["dependencies"]["unaffected"] = "^1.0.0"
-    (site / "package.json").write_text(json.dumps(manifest))
-    lock = yaml.safe_load((site / "pnpm-lock.yaml").read_text())
-    lock["importers"]["."]["dependencies"]["unaffected"] = {
-        "specifier": "^1.0.0",
-        "version": "1.0.0",
-    }
-    lock["packages"].update({"unaffected@1.0.0": {}, "transitive@2.0.0": {}})
-    (site / "pnpm-lock.yaml").write_text(yaml.safe_dump(lock))
-    before = helper["valid_snapshot"](site)
-    lock["packages"]["transitive@2.1.0"] = {}
-    del lock["packages"]["transitive@2.0.0"]
-    (site / "pnpm-lock.yaml").write_text(yaml.safe_dump(lock))
-    after = helper["valid_snapshot"](site)
-    assert helper["security_only_direct_violation"](before, after, {"renderer"}) is None
 
 
 @pytest.mark.parametrize("unrelated_churn", [False, True])
@@ -2216,10 +2426,9 @@ def test_security_only_allows_required_nested_version_for_direct_name(site):
         0,
     )
     assert (
-        helper["security_only_direct_violation"](
+        helper["security_only_violation"](
             before_snapshot,
             after_snapshot,
-            {"renderer"},
             confirmed_ids={detail["url"]},
             audit_before=before,
             source="pnpm",
@@ -2666,19 +2875,16 @@ def test_security_only_limits_unchanged_parent_to_remediation_path(
         "vulnerabilities": {"child": vulnerability},
     }
     confirmed = {detail["url"] if package_manager == "pnpm" else "child"}
-    violation = helper["security_only_direct_violation"](
+    violation = helper["security_only_violation"](
         before_snapshot,
         after_snapshot,
-        {"child"},
         confirmed_ids=confirmed,
         audit_before=before,
         source=package_manager,
     )
-    if sibling_changed and not parent_changed:
-        assert (
-            violation
-            and "sibling" in violation
-            and "without a confirmed security fix" in violation
+    if sibling_changed and not parent_changed and not reused_targets:
+        assert violation == (
+            "sibling@1.1.0 was added without a related security finding"
         )
     else:
         assert violation is None
@@ -2710,12 +2916,12 @@ def test_security_reference_requires_a_vulnerable_old_subtree(
                         "sibling": "1.1.0" if fixed else "1.0.0",
                     }
                 },
-                "child@1.1.0": {},
-                "sibling@1.1.0": {dependency_kind: {"child": "1.1.0"}},
             }
-            if not fixed:
+            if fixed:
+                entries["child@1.1.0"] = {}
+                entries["sibling@1.1.0"] = {dependency_kind: {"child": "1.1.0"}}
+            else:
                 entries["child@1.0.0"] = {}
-            if not (fixed and old_sibling_vulnerable):
                 entries["sibling@1.0.0"] = (
                     {dependency_kind: {"child": "1.0.0"}}
                     if old_sibling_vulnerable
@@ -2769,10 +2975,9 @@ def test_security_reference_requires_a_vulnerable_old_subtree(
         "package_manager": source,
         "vulnerabilities": {"child": {"via": [detail]} if source == "pnpm" else detail},
     }
-    violation = helper["security_only_direct_violation"](
+    violation = helper["security_only_violation"](
         before_snapshot,
         after_snapshot,
-        {"child"},
         confirmed_ids={detail["url"] if source == "pnpm" else "child"},
         audit_before=audit,
         source=source,
@@ -2799,23 +3004,18 @@ def test_security_only_checks_selected_pnpm_importer_references(
     new_root = f"parent@1.0.0({context_name}@1.1.0)"
 
     def snapshot(fixed):
+        sibling = "2.0.0" if fixed and sibling_changed else "1.0.0"
+        root = new_root if fixed else old_root
+        fixed_version = "1.1.0" if fixed and not parent_on_security_path else "1.0.0"
         entries = {
-            old_root: {dependency_kind: {"sibling": "1.0.0"}},
-            new_root: {
-                dependency_kind: {"sibling": "2.0.0" if sibling_changed else "1.0.0"}
-            },
-            "sibling@1.0.0": {},
-            "sibling@2.0.0": {},
-            "child@1.1.0": {},
-            "fixed@1.1.0"
-            if fixed and not parent_on_security_path
-            else "fixed@1.0.0": {},
+            root: {dependency_kind: {"sibling": sibling}},
+            f"sibling@{sibling}": {},
+            f"fixed@{fixed_version}": {},
         }
         if parent_on_security_path:
-            entries[old_root][dependency_kind]["child"] = "1.1.0" if fixed else "1.0.0"
-            entries[new_root][dependency_kind]["child"] = "1.1.0"
-            if not fixed:
-                entries["child@1.0.0"] = {}
+            child = "1.1.0" if fixed else "1.0.0"
+            entries[root][dependency_kind]["child"] = child
+            entries[f"child@{child}"] = {}
         lock = {
             "lockfileVersion": "9.0",
             "importers": {
@@ -2823,15 +3023,11 @@ def test_security_only_checks_selected_pnpm_importer_references(
                     "dependencies": {
                         "parent": {
                             "specifier": "1.0.0",
-                            "version": (new_root if fixed else old_root).split(
-                                "parent@", 1
-                            )[1],
+                            "version": root.split("parent@", 1)[1],
                         },
                         "fixed": {
                             "specifier": "^1.0.0",
-                            "version": "1.1.0"
-                            if fixed and not parent_on_security_path
-                            else "1.0.0",
+                            "version": fixed_version,
                         },
                     }
                 }
@@ -2855,10 +3051,9 @@ def test_security_only_checks_selected_pnpm_importer_references(
         audit, {"package_manager": "pnpm", "vulnerabilities": {}}, "pnpm", before, after
     )
     assert confirmed == {detail["url"]}
-    violation = helper["security_only_direct_violation"](
+    violation = helper["security_only_violation"](
         before,
         after,
-        {name},
         confirmed_ids=confirmed,
         audit_before=audit,
         source="pnpm",
@@ -2866,7 +3061,7 @@ def test_security_only_checks_selected_pnpm_importer_references(
     if parent_on_security_path and not sibling_changed:
         assert violation is None
     else:
-        assert violation and ("parent" in violation or "sibling" in violation)
+        assert violation and "sibling@" in violation
 
 
 @pytest.mark.parametrize("source", ["npm", "pnpm"])
@@ -2940,10 +3135,9 @@ def test_security_patch_retains_its_required_subtree_changes(
     )
     assert confirmed == {detail["url"] if source == "pnpm" else "child"}
     assert (
-        helper["security_only_direct_violation"](
+        helper["security_only_violation"](
             before,
             after,
-            {"child"},
             confirmed_ids=confirmed,
             audit_before=audit,
             source=source,
