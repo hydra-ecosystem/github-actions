@@ -1905,6 +1905,8 @@ def _npm_dependency_reaches(
 def _pnpm_package_key(entries, name, reference):
     if not isinstance(reference, str):
         return None
+    if reference in entries:
+        return reference
     candidate = reference if reference.startswith(f"{name}@") else f"{name}@{reference}"
     if candidate in entries:
         return candidate
@@ -1913,564 +1915,157 @@ def _pnpm_package_key(entries, name, reference):
     return matches[0] if len(matches) == 1 else None
 
 
-def _pnpm_dependency_reaches(
-    lock, root_name, target_name, target_nodes, verified_versions=(), *, root_nodes=None
-):
-    """Follow pnpm edges from a direct package or exact installed nodes."""
-    if root_nodes is None:
-        importer = lock.get("importers", {}).get(".", {})
-        if not isinstance(importer, dict):
-            return False
-        direct_version = None
-        for section in ("dependencies", "devDependencies", "optionalDependencies"):
-            entry = importer.get(section, {}).get(root_name)
-            if isinstance(entry, dict):
-                direct_version = entry.get("version")
-            elif isinstance(entry, str):
-                direct_version = entry
-            if isinstance(direct_version, str):
-                break
-        if not isinstance(direct_version, str):
-            return False
-    snapshot_entries = lock.get("snapshots", {})
-    if not isinstance(snapshot_entries, dict):
-        snapshot_entries = {}
-    entries = {
-        key: entry
-        for key, entry in snapshot_entries.items()
-        if isinstance(key, str) and isinstance(entry, dict)
-    }
-    if not entries:
-        package_entries = lock.get("packages", {})
-        if isinstance(package_entries, dict):
-            entries = {
-                key: entry
-                for key, entry in package_entries.items()
-                if isinstance(key, str) and isinstance(entry, dict)
-            }
-
-    verified_versions = {
-        version.split("(", 1)[0]
-        for version in verified_versions
-        if isinstance(version, str)
-    }
-
-    if root_nodes is not None:
-        roots = [node for node in root_nodes if node in entries]
-    else:
-        root_reference = (
-            direct_version
-            if direct_version.startswith(f"{root_name}@")
-            else f"{root_name}@{direct_version}"
-        )
-        roots = [key for key in entries if key == root_reference]
-        if not roots:
-            plain_root = root_reference.split("(", 1)[0]
-            matches = [key for key in entries if key.split("(", 1)[0] == plain_root]
-            roots = matches if len(matches) == 1 else []
-    if not roots:
-        return False
-    queue, visited = list(roots), set()
-    while queue:
-        node = queue.pop()
-        if node in visited:
-            continue
-        visited.add(node)
-        entry = entries.get(node)
-        if not isinstance(entry, dict):
-            continue
-        plain_node = node.split("(", 1)[0]
-        plain_targets = {target for target in target_nodes if "(" not in target}
-        if plain_node.rsplit("@", 1)[0] == target_name and (
-            node in target_nodes
-            or (
-                plain_node in plain_targets
-                and plain_node.rsplit("@", 1)[-1] in verified_versions
-            )
-        ):
-            return True
-        for section in ("dependencies", "optionalDependencies"):
-            dependencies = entry.get(section, {})
-            if not isinstance(dependencies, dict):
-                continue
-            for dependency, reference in dependencies.items():
-                child = _pnpm_package_key(entries, dependency, reference)
-                if child is None:
-                    continue
-                plain_child = child.split("(", 1)[0]
-                plain_targets = {target for target in target_nodes if "(" not in target}
-                exact_match = child in target_nodes
-                plain_version_match = (
-                    plain_child in plain_targets
-                    and plain_child.rsplit("@", 1)[-1] in verified_versions
-                )
-                if dependency == target_name and (exact_match or plain_version_match):
-                    return True
-                queue.append(child)
-    return False
-
-
-def _package_nodes_for_versions(lock, name, source, versions):
-    """Return exact installed package nodes for verified patched versions."""
-    versions = {version.split("(", 1)[0] for version in versions}
-    if not versions:
-        return set()
-    if source == "npm":
-        return {
-            node
-            for node, version in package_paths(lock, name, source).items()
-            if version.split("(", 1)[0] in versions
-        }
-    return {
-        path.split("/", 1)[1]
-        for path, version in package_paths(lock, name, source).items()
-        if path.split("/", 1)[0] in ("packages", "snapshots")
-        and version.split("(", 1)[0] in versions
-    }
-
-
-def _confirmed_parent_change(
-    data, confirmed_ids, before_snapshot, after_snapshot, source, direct_name
-):
-    """Prove a changed direct parent was needed for a confirmed child fix."""
-    if not isinstance(data, dict) or not isinstance(confirmed_ids, set):
-        return False
+def _dependency_graph(snapshot, source):
+    """Map installed nodes to package identities, dependencies and integrity."""
     if source == "pnpm":
-        before_lock = yaml.safe_load(before_snapshot[1]["pnpm-lock.yaml"])
-        after_lock = yaml.safe_load(after_snapshot[1]["pnpm-lock.yaml"])
-    else:
-        before_lock, after_lock = before_snapshot[3], after_snapshot[3]
-    for child_name, vulnerability in data.get("vulnerabilities", {}).items():
-        details = vulnerability.get("via", []) if source == "pnpm" else [vulnerability]
-        for detail in details:
-            if not isinstance(detail, dict):
-                continue
-            identity = detail.get("url") if source == "pnpm" else child_name
-            if identity not in confirmed_ids or child_name == direct_name:
-                continue
-            if package_paths(before_lock, child_name, source) == package_paths(
-                after_lock, child_name, source
-            ):
-                continue
-            target_nodes = {
-                node for node in detail.get("nodes", []) if isinstance(node, str)
+        lock = yaml.safe_load(snapshot[1]["pnpm-lock.yaml"])
+        packages = lock.get("packages") or {}
+        nodes = lock.get("snapshots") or packages
+        importer = (lock.get("importers") or {}).get(".") or {}
+        project = {
+            section: {
+                name: reference["version"] if isinstance(reference, dict) else reference
+                for name, reference in (importer.get(section) or {}).items()
             }
-            if not target_nodes:
-                continue
-            patched_nodes = _package_nodes_for_versions(
-                after_lock,
-                child_name,
-                source,
-                detail.get("_verifiedPatchedVersions", []),
+            for section in importer
+            if section.endswith("ependencies")
+        }
+    else:
+        packages = nodes = snapshot[3].get("packages", {})
+        project = nodes.get("")
+    identities, children, integrity = {}, {}, {}
+    for node, entry in {**nodes, "": project}.items():
+        entry = entry if isinstance(entry, dict) else {}
+        digest = None
+        if not node:
+            identity = ("package.json", None)
+        elif source == "pnpm":
+            plain = node.split("(", 1)[0]
+            identity = tuple(plain.rsplit("@", 1))
+            digest = ((packages.get(plain) or {}).get("resolution") or {}).get(
+                "integrity"
             )
-            remaining_versions = set(
-                package_paths(after_lock, child_name, source).values()
-            )
-            remaining_nodes = _package_nodes_for_versions(
-                after_lock, child_name, source, remaining_versions
-            )
-            removed = not (
-                _npm_dependency_reaches(
-                    after_lock, direct_name, child_name, remaining_nodes
-                )
-                if source == "npm"
-                else _pnpm_dependency_reaches(
-                    after_lock,
-                    direct_name,
-                    child_name,
-                    remaining_nodes,
-                    remaining_versions,
-                )
-            )
-            if not patched_nodes and not removed:
-                continue
-            if source == "npm":
-                if _npm_dependency_reaches(
-                    before_lock, direct_name, child_name, target_nodes
-                ) and (
-                    removed
-                    or _npm_dependency_reaches(
-                        after_lock, direct_name, child_name, patched_nodes
-                    )
-                ):
-                    return True
-                continue
-            if _pnpm_dependency_reaches(
-                before_lock,
-                direct_name,
-                child_name,
-                target_nodes,
-                detail.get("_verifiedVulnerableVersions", []),
-            ) and (
-                removed
-                or _pnpm_dependency_reaches(
-                    after_lock,
-                    direct_name,
-                    child_name,
-                    patched_nodes,
-                    detail.get("_verifiedPatchedVersions", []),
-                )
-            ):
-                return True
-    return False
-
-
-def security_only_direct_violation(
-    before,
-    after,
-    affected,
-    *,
-    confirmed_ids=None,
-    audit_before=None,
-    source=None,
-):
-    """Reject direct changes that a security run cannot attribute to a fix."""
-    confirmed_ids = set(confirmed_ids or ())
-    source = source or (
-        audit_before.get("package_manager", "npm")
-        if isinstance(audit_before, dict)
-        else "npm"
-    )
-    confirmed_names = _confirmed_package_names(audit_before, source, confirmed_ids)
-
-    def attributable(name):
-        return name in confirmed_names or _confirmed_parent_change(
-            audit_before,
-            confirmed_ids,
-            before,
-            after,
-            source,
-            name,
-        )
-
-    for section in ("dependencies", "devDependencies", "optionalDependencies"):
-        old = before[2].get(section, {})
-        new = after[2].get(section, {})
-        for name in set(old) | set(new):
-            if name not in old or name not in new or old[name] != new[name]:
-                if attributable(name):
-                    continue
-                if name in affected:
-                    return (
-                        f"{section}.{name} direct dependency changed during "
-                        "security-only maintenance without a confirmed security fix"
-                    )
-                return f"{section}.{name} manifest changed during security-only maintenance"
-            old_version = direct_versions(before).get((section, name))
-            new_version = direct_versions(after).get((section, name))
-            if old_version != new_version:
-                if attributable(name):
-                    continue
-                if name in affected:
-                    return (
-                        f"{section}.{name} direct dependency resolved version changed "
-                        "during security-only maintenance without a confirmed security fix"
-                    )
-                return (
-                    f"{section}.{name} resolved version changed during security-only "
-                    "maintenance"
-                )
-            if direct_reference(before, section, name) != direct_reference(
-                after, section, name
-            ):
-                if attributable(name):
-                    continue
-                if name in affected:
-                    return (
-                        f"{section}.{name} direct reference changed during security-only "
-                        "maintenance without a confirmed security fix"
-                    )
-                return (
-                    f"{section}.{name} direct reference changed during security-only "
-                    "maintenance"
-                )
-
-    before_lock = (
-        yaml.safe_load(before[1]["pnpm-lock.yaml"]) if source == "pnpm" else before[3]
-    )
-    after_lock = (
-        yaml.safe_load(after[1]["pnpm-lock.yaml"]) if source == "pnpm" else after[3]
-    )
-    dependency_reaches = (
-        _pnpm_dependency_reaches if source == "pnpm" else _npm_dependency_reaches
-    )
-
-    def installed_entries(lock):
-        """Return concrete installed nodes from the native lockfile."""
-        snapshots = lock.get("snapshots", {})
-        if source == "pnpm" and isinstance(snapshots, dict) and snapshots:
-            entries = snapshots
         else:
-            entries = lock.get("packages", {})
-        if not isinstance(entries, dict):
-            return {}
-        return {
-            node: entry
-            for node, entry in entries.items()
-            if isinstance(node, str)
-            and ("@" in node if source == "pnpm" else "node_modules/" in node)
+            name = entry.get("name") or node.rsplit("node_modules/", 1)[-1]
+            identity = (name, entry.get("version"))
+            digest = entry.get("integrity")
+        identities[node] = identity
+        if digest:
+            integrity.setdefault(identity, set()).add(digest)
+        children[node] = {
+            child
+            for section in (
+                "dependencies",
+                "devDependencies",
+                "optionalDependencies",
+                "peerDependencies",
+            )
+            for dependency, reference in (entry.get(section) or {}).items()
+            if (
+                child := (
+                    _pnpm_package_key(nodes, dependency, reference)
+                    if source == "pnpm"
+                    else _npm_dependency_node(nodes, node, dependency)
+                )
+            )
         }
+    return identities, children, integrity
 
-    direct_names = {
-        name
-        for section in ("dependencies", "devDependencies", "optionalDependencies")
-        for manifest in (before[2], after[2])
-        for name in manifest.get(section, {})
+
+def _reachable(edges, roots):
+    found, queue = set(roots), list(roots)
+    while queue:
+        for node in edges.get(queue.pop(), ()):
+            if node not in found:
+                found.add(node)
+                queue.append(node)
+    return found
+
+
+def _downgraded_dependency(graphs, names):
+    """Report an unchanged package that now uses an older version of a dependency."""
+    selected = []
+    for identities, children, _ in graphs:
+        versions: dict = {}
+        for node, dependencies in children.items():
+            for name, version in (identities[child] for child in dependencies):
+                if name in names and (parsed := stable_version(version)):
+                    # Compare each npm location. pnpm peer contexts share versions.
+                    edge = (node.split("(", 1)[0], identities[node], name)
+                    versions[edge] = max(versions.get(edge, parsed), parsed)
+        selected.append(versions)
+    for edge in sorted(selected[0].keys() & selected[1].keys(), key=str):
+        if selected[1][edge] < selected[0][edge]:
+            _, parent, name = edge
+            return f"{name} was downgraded for {'@'.join(filter(None, parent))}"
+    return None
+
+
+def security_only_violation(before, after, *, confirmed_ids, audit_before, source):
+    """Reject a change that belongs to no vulnerable package.
+
+    A security update can change a vulnerable package, a direct or indirect parent
+    of a confirmed fix, and the dependencies of both. Any other version that enters
+    the lockfile is a routine upgrade.
+    """
+    findings = audit_before.get("vulnerabilities", {})
+    confirmed = _confirmed_package_names(audit_before, source, confirmed_ids)
+    vulnerable = {
+        (name, version)
+        for name in confirmed
+        for detail in (
+            findings[name].get("via", []) if source == "pnpm" else [findings[name]]
+        )
+        if source == "npm" or detail.get("url") in confirmed_ids
+        for version in detail.get("_verifiedVulnerableVersions", [])
     }
-    old_direct_versions, new_direct_versions = (
-        direct_versions(before),
-        direct_versions(after),
-    )
-    allowed_roots = {
-        name
-        for name in direct_names
-        if attributable(name)
-        and any(
-            old_direct_versions.get((section, name))
-            != new_direct_versions.get((section, name))
-            for section in ("dependencies", "devDependencies", "optionalDependencies")
+    graphs = [_dependency_graph(snapshot, source) for snapshot in (before, after)]
+    installed = [set(identities.values()) for identities, _, _ in graphs]
+    added = installed[1] - installed[0]
+    identities, children, _ = graphs[0]
+    parents: dict = {}
+    for node, dependencies in children.items():
+        for dependency in dependencies:
+            parents.setdefault(dependency, set()).add(node)
+    above = {
+        identities[node][0]
+        for node in _reachable(
+            parents, {n for n, identity in identities.items() if identity in vulnerable}
         )
     }
-
-    def on_remediation_path(lock, nodes, *, patched):
-        if not isinstance(audit_before, dict):
-            return False
-        for child_name, vulnerability in audit_before.get(
-            "vulnerabilities", {}
-        ).items():
-            details = (
-                vulnerability.get("via", []) if source == "pnpm" else [vulnerability]
-            )
-            for detail in details:
-                if not isinstance(detail, dict):
-                    continue
-                identity = detail.get("url") if source == "pnpm" else child_name
-                if identity not in confirmed_ids:
-                    continue
-                versions = detail.get(
-                    "_verifiedPatchedVersions"
-                    if patched
-                    else "_verifiedVulnerableVersions",
-                    [],
+    for section in ("dependencies", "devDependencies", "optionalDependencies"):
+        old, new = before[2].get(section, {}), after[2].get(section, {})
+        for name in sorted(old.keys() | new.keys()):
+            if old.get(name) != new.get(name) and name not in confirmed | above:
+                return f"{section}.{name} changed in package.json without a confirmed security fix"
+    previous = graphs[0][0]
+    identities, children, _ = graphs[1]
+    related = {
+        identities[node]
+        for node in _reachable(
+            children,
+            {
+                node
+                for node, identity in identities.items()
+                if identity[0] in findings.keys() | above
+                # An npm package can also move to a version installed elsewhere.
+                and (
+                    identity in added
+                    or source == "npm"
+                    and previous.get(node) != identity
                 )
-                targets = (
-                    _package_nodes_for_versions(lock, child_name, source, versions)
-                    if patched
-                    else {
-                        node
-                        for node in detail.get("nodes", [])
-                        if isinstance(node, str)
-                    }
-                )
-                if not targets:
-                    continue
-                if source == "pnpm":
-                    reaches = _pnpm_dependency_reaches(
-                        lock, None, child_name, targets, versions, root_nodes=nodes
-                    )
-                else:
-                    reaches = _npm_dependency_reaches(
-                        lock, None, child_name, targets, root_nodes=nodes
-                    )
-                if reaches:
-                    return True
-        return False
-
-    before_entries = installed_entries(before_lock)
-    after_entries = installed_entries(after_lock)
-
-    remediation_roots_before, remediation_roots_after = set(), set()
-
-    def unrelated_reference(node, *, after_node=None):
-        after_node = after_node or node
-        old_entry, new_entry = before_entries.get(node), after_entries.get(after_node)
-        if not isinstance(old_entry, dict) or not isinstance(new_entry, dict):
-            return None
-        if source == "npm" and old_entry.get("version") != new_entry.get("version"):
-            return None
-        for section in ("dependencies", "optionalDependencies"):
-            old_edges, new_edges = (
-                old_entry.get(section, {}),
-                new_entry.get(section, {}),
-            )
-            if not isinstance(old_edges, dict) or not isinstance(new_edges, dict):
-                return f"{node} has unverifiable dependency references during security-only maintenance"
-            for dependency in old_edges.keys() | new_edges.keys():
-                if source == "pnpm":
-                    old_child = _pnpm_package_key(
-                        before_entries, dependency, old_edges.get(dependency)
-                    )
-                    new_child = _pnpm_package_key(
-                        after_entries, dependency, new_edges.get(dependency)
-                    )
-                else:
-                    old_child = (
-                        _npm_dependency_node(
-                            before_lock.get("packages", {}), node, dependency
-                        )
-                        if dependency in old_edges
-                        else None
-                    )
-                    new_child = (
-                        _npm_dependency_node(
-                            after_lock.get("packages", {}), after_node, dependency
-                        )
-                        if dependency in new_edges
-                        else None
-                    )
-                old_package = before_entries.get(old_child, {})
-                new_package = after_entries.get(new_child, {})
-                resolved_change = old_child != new_child
-                if (
-                    source == "npm"
-                    and isinstance(old_package, dict)
-                    and isinstance(new_package, dict)
-                ):
-                    resolved_change = resolved_change or any(
-                        old_package.get(key) != new_package.get(key)
-                        for key in ("version", "resolved", "integrity")
-                    )
-                if (
-                    old_edges.get(dependency) == new_edges.get(dependency)
-                    and not resolved_change
-                ):
-                    continue
-                if on_remediation_path(
-                    before_lock, {old_child} if old_child else set(), patched=False
-                ) and (
-                    dependency not in new_edges
-                    or on_remediation_path(
-                        after_lock, {new_child} if new_child else set(), patched=True
-                    )
-                ):
-                    if source == "pnpm":
-                        old_version = (
-                            stable_version(
-                                old_child.split("(", 1)[0].rsplit("@", 1)[-1]
-                            )
-                            if old_child
-                            else None
-                        )
-                        new_version = (
-                            stable_version(
-                                new_child.split("(", 1)[0].rsplit("@", 1)[-1]
-                            )
-                            if new_child
-                            else None
-                        )
-                    else:
-                        old_version = (
-                            stable_version(old_package.get("version"))
-                            if isinstance(old_package, dict)
-                            else None
-                        )
-                        new_version = (
-                            stable_version(new_package.get("version"))
-                            if isinstance(new_package, dict)
-                            else None
-                        )
-                    if old_version is not None and dependency not in new_edges:
-                        remediation_roots_before.add(old_child)
-                    elif (
-                        old_version is not None
-                        and new_version is not None
-                        and old_version != new_version
-                    ):
-                        remediation_roots_before.add(old_child)
-                        remediation_roots_after.add(new_child)
-                    continue
-                return (
-                    f"{dependency} dependency reference changed during security-only "
-                    "maintenance without a confirmed security fix"
-                )
-        return None
-
-    if source == "pnpm":
-        for section in ("dependencies", "devDependencies", "optionalDependencies"):
-            for name in before[2].get(section, {}):
-                if old_direct_versions.get((section, name)) != new_direct_versions.get(
-                    (section, name)
-                ):
-                    continue
-                old_reference = direct_reference(before, section, name)
-                new_reference = direct_reference(after, section, name)
-                if old_reference == new_reference:
-                    continue
-                old_root = _pnpm_package_key(
-                    before_entries,
-                    name,
-                    old_reference.get("version")
-                    if isinstance(old_reference, dict)
-                    else old_reference,
-                )
-                new_root = _pnpm_package_key(
-                    after_entries,
-                    name,
-                    new_reference.get("version")
-                    if isinstance(new_reference, dict)
-                    else new_reference,
-                )
-                if old_root is None or new_root is None:
-                    return f"{section}.{name} has an unverifiable direct dependency reference"
-                violation = unrelated_reference(old_root, after_node=new_root)
-                if violation:
-                    return violation
-
-    reference_violations = {
-        node: unrelated_reference(node)
-        for node in before_entries.keys() | after_entries.keys()
+            },
+        )
     }
-    for node in before_entries.keys() | after_entries.keys():
-        reference_violation = reference_violations[node]
-        if (
-            before_entries.get(node) == after_entries.get(node)
-            and not reference_violation
-        ):
-            continue
-        name = (
-            node.split("(", 1)[0].rsplit("@", 1)[0]
-            if source == "pnpm"
-            else node.rsplit("node_modules/", 1)[-1]
-        )
-        old_nodes = {node} if node in before_entries else set()
-        new_nodes = {node} if node in after_entries else set()
-
-        def reaches_from(roots):
-            return any(
-                (old_nodes and dependency_reaches(before_lock, root, name, old_nodes))
-                or (new_nodes and dependency_reaches(after_lock, root, name, new_nodes))
-                for root in roots
-            )
-
-        if reaches_from(allowed_roots):
-            continue
-        if reference_violation:
-            if reaches_from(direct_names):
-                return reference_violation
-            continue
-        if (
-            old_nodes
-            and dependency_reaches(
-                before_lock, None, name, old_nodes, root_nodes=remediation_roots_before
-            )
-        ) or (
-            new_nodes
-            and dependency_reaches(
-                after_lock, None, name, new_nodes, root_nodes=remediation_roots_after
-            )
-        ):
-            continue
-        if on_remediation_path(
-            before_lock, old_nodes, patched=False
-        ) or on_remediation_path(after_lock, new_nodes, patched=True):
-            continue
-        if not reaches_from(direct_names):
-            continue
-        return (
-            f"{name} transitive dependency changed during security-only "
-            "maintenance without a confirmed security fix"
-        )
-
+    downgrade = _downgraded_dependency(graphs, findings.keys() - confirmed)
+    if downgrade:
+        return downgrade
+    for name, version in sorted(added - related, key=str):
+        return f"{name}@{version} was added without a related security finding"
+    for identity in sorted(installed[0] & installed[1], key=str):
+        old, new = (integrity.get(identity, set()) for _, _, integrity in graphs)
+        if old and new and old.isdisjoint(new):
+            return f"{identity[0]}@{identity[1]} changed its integrity"
     return None
 
 
@@ -3567,20 +3162,21 @@ def prepare(
             confirmation = confirmed_fixes(
                 before, evidence, package_manager, initial_snapshot, snapshot
             )
-            return confirmation, security_only_direct_violation(
+            if not confirmation:
+                return confirmation, None
+            return confirmation, security_only_violation(
                 initial_snapshot,
                 snapshot,
-                affected,
                 confirmed_ids=confirmation,
                 audit_before=before,
                 source=package_manager,
             )
 
-        confirmation, direct_violation = confirm_security(security_snapshot)
-        if confirmation and direct_violation and package_manager == "pnpm":
+        confirmation, violation = confirm_security(security_snapshot)
+        if confirmation and violation and package_manager == "pnpm":
             # One unrelated change must not discard every confirmed fix.
             notes.append(
-                f"Tried again with only the confirmed security fixes: {direct_violation}."
+                f"Tried again with only the confirmed security fixes: {violation}."
             )
             first = confirmation
             retried = reapply_confirmed_pnpm_fixes(
@@ -3599,24 +3195,20 @@ def prepare(
             if security_snapshot == initial_snapshot:
                 confirmation = set()
             else:
-                confirmation, direct_violation = confirm_security(security_snapshot)
-            if confirmation and not direct_violation and first - confirmation:
+                confirmation, violation = confirm_security(security_snapshot)
+            if confirmation and not violation and first - confirmation:
                 notes.append(
                     "The second attempt did not keep these confirmed fixes: "
                     + ", ".join(sorted(first - confirmation))
                     + "."
                 )
-        if not confirmation or direct_violation:
+        if not confirmation or violation:
             proposal_complete = False
             restore_snapshot(directory, initial_snapshot)
             security_snapshot = initial_snapshot
             notes.append(
                 "Discarded dependency changes: "
-                + (
-                    direct_violation + "."
-                    if direct_violation
-                    else "no confirmed security fixes."
-                )
+                + (violation + "." if violation else "no confirmed security fixes.")
                 + " Routine upgrades require an upgrades run."
             )
     last_valid_snapshot = security_snapshot
@@ -3860,10 +3452,9 @@ def prepare(
             not confirmed_fixes(
                 before, after, package_manager, initial_snapshot, after_snapshot
             )
-            or security_only_direct_violation(
+            or security_only_violation(
                 initial_snapshot,
                 after_snapshot,
-                affected,
                 confirmed_ids=confirmed_fixes(
                     before, after, package_manager, initial_snapshot, after_snapshot
                 ),

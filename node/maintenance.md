@@ -25,8 +25,19 @@ only that those selected checks passed, not that every vulnerability was fixed.
 ## Maintenance behavior
 
 Security audits attempt compatible fixes at all severities. Security-only runs
-retain changes only when before/after audit evidence confirms a security fix;
-unrelated changes are discarded. The engine does not force incompatible upgrades
+keep a proposal only when before/after audit evidence confirms at least one
+security fix. A new package version can enter the lockfile only if it belongs to
+one of these groups:
+
+- a package that the first audit reported, including one that is only partly fixed
+- a direct or indirect parent of a confirmed fix
+- a dependency of a changed package in the first two groups
+
+`package.json` can change only for a confirmed fix or its parent. Any other new
+version discards the whole proposal. So does an installed version whose integrity
+changes, and a reported package without a confirmed fix that becomes older for a
+parent that did not change. Removed packages and new links between installed
+versions are allowed. The engine does not force incompatible upgrades
 or remove project overrides automatically.
 
 When pnpm's initial security fix leaves findings, the engine keeps the lockfile
@@ -40,7 +51,8 @@ whether the proposal can be retained.
 
 If a security-only pnpm proposal has confirmed fixes and an unrelated change, the
 engine restores the original files and tries once more. The second attempt
-updates only the packages with confirmed fixes. The engine discards the proposal if the second attempt also has an unrelated change.
+updates only the packages with confirmed fixes. The engine discards the proposal
+if the second attempt also has an unrelated change.
 
 Node runtime updates use Node's official release index, independently of package
 advisory counts. A Node-only security update can therefore open a PR when no npm
